@@ -332,3 +332,25 @@ def test_download_keeps_a_non_ascii_name_without_header_injection(login):
     assert r.content == pdf([statement()])
     assert unquote(c.get(f"/api/statements/{load(c, pdf([statement(lp='Zoë')]), name='Zoë.pdf')['id']}/file")
                    .headers["content-disposition"].split("UTF-8''")[1]) == "Zoë.pdf"
+
+
+def test_table_value_bbox_is_the_text_not_the_cell(login):
+    """A table PDF's bbox is the value's characters, like a statement's, not the ruled cell around them."""
+    b = io.BytesIO()
+    c = canvas_mod.Canvas(b, pagesize=landscape(A4), invariant=1)
+    x, w, row_h, top = 20, 60, 30, 60  # cells 60 x 30 pt; values drawn 5 pt in from the left, baseline 10 pt above the cell bottom
+    for r, cells in enumerate([HEAD, row("LP One")]):
+        for i, v in enumerate(cells):
+            c.rect(x + i * w, landscape(A4)[1] - top - (r + 1) * row_h, w, row_h)
+            c.setFont("Helvetica", 8 if r else 5)  # small header text so every header stays inside its cell
+            c.drawString(x + i * w + (5 if r else 2), landscape(A4)[1] - top - (r + 1) * row_h + 10, v)
+    c.save()
+    load(c := login(), b.getvalue(), name="cells.pdf")
+    nav = c.get(f"/api/positions/{c.get('/api/positions').json()[0]['id']}/source").json()["fields"]["nav"]
+    x0, t, x1, bot = nav["bbox"]
+    want_x0 = x + 7 * w + 5  # NAV is column H
+    want_x1 = want_x0 + 3 * 8 * 0.556  # "550" in 8 pt Helvetica
+    baseline = top + 2 * row_h - 10  # from the page top
+    assert abs(x0 - want_x0) <= 2 and abs(x1 - want_x1) <= 2, nav["bbox"]
+    assert baseline - 10 <= t < baseline < bot <= baseline + 4, nav["bbox"]
+    assert x1 - x0 < w - 20 and bot - t < row_h - 10  # well inside the cell, not the cell

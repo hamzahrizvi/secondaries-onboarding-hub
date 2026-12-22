@@ -214,6 +214,18 @@ def _box(b) -> list[float] | None:
     return [round(float(x), 1) for x in b] if b else None
 
 
+def _text_box(page, cell):
+    """The extent of the text characters whose centre lies in the cell; the cell itself when it has none."""
+    if not cell:
+        return None
+    x0, top, x1, bottom = cell
+    ch = [c for c in page.chars if not c["text"].isspace()
+          and x0 <= (c["x0"] + c["x1"]) / 2 <= x1 and top <= (c["top"] + c["bottom"]) / 2 <= bottom]
+    if not ch:
+        return cell
+    return [min(c["x0"] for c in ch), min(c["top"] for c in ch), max(c["x1"] for c in ch), max(c["bottom"] for c in ch)]
+
+
 def _clean(c) -> str:
     return " ".join(str(c or "").split())
 
@@ -268,7 +280,7 @@ def _pdf_table(pages) -> dict | None:
                         continue  # blank, or the header repeated inside the table
                     rows.append((len(rows) + 1, r))
                     boxes = t.rows[j - 1].cells
-                    where[len(rows)] = {c: (pno, f"p{pno}:r{j}c{c + 1}", _box(boxes[c] if c < len(boxes) else None))
+                    where[len(rows)] = {c: (pno, f"p{pno}:r{j}c{c + 1}", _box(_text_box(page, boxes[c] if c < len(boxes) else None)))
                                         for c in range(len(r))}
             break  # the first qualifying table on a page
     if header is None:
