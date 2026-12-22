@@ -134,7 +134,8 @@ addEventListener("resize", () => { glide($(".nav")); glide($("#exStatus")); glid
 
 // ---- sheets (dark glass, never alert or confirm) ----
 const sheet = $("#sheet");
-function openSheet(title, html) {
+function openSheet(title, html, cls = "") {
+  sheet.className = "sheet " + cls;  // "drawer": a panel down the right on a wide screen
   $("#sheetTitle").textContent = title;
   $("#sheetBody").innerHTML = html;
   drawIcons($("#sheetBody"));
@@ -363,7 +364,7 @@ async function loadExceptions() {
       ? `<input class="field small note" placeholder="Note" maxlength="2000" data-id="${x.id}" aria-label="Note for row ${x.row_number}" ${write ? "" : "disabled"}>
          <button class="round small" data-id="${x.id}" data-tip="Resolve with this note" aria-label="Resolve" ${write ? "" : "disabled"}>${ic("tick")}</button>`
       : `${state("check", "ok", `Resolved by ${x.resolved_by}, ${when(x.resolved_at)}`)}<span class="done" data-tip="${esc(x.resolution_note)}">${esc(x.resolution_note)}</span>`;
-    return `<div class="tr ex-row"><span class="mid"><b data-tip="File ${x.statement_id}, row ${x.row_number}">${esc(vals[0])}</b><small><span>${esc(vals[1])}</span><span class="sep"> · </span><span>file ${x.statement_id}, row ${x.row_number}</span></small>
+    return `<div class="tr ex-row"><button class="round small src-btn" type="button" data-eid="${x.id}" data-sid="${x.statement_id}" aria-label="Source of file ${x.statement_id}, row ${x.row_number}" data-tip="Where this row is in the file">${ic("file")}</button><span class="mid"><b data-tip="File ${x.statement_id}, row ${x.row_number}">${esc(vals[0])}</b><small><span>${esc(vals[1])}</span><span class="sep"> · </span><span>file ${x.statement_id}, row ${x.row_number}</span></small>
       <span class="pills">${pills}</span></span>${act}</div>`;
   }).join("") || `<p class="empty">${exShow === "open" ? "Nothing open. Every loaded row passed or was resolved." : "Nothing resolved yet."}</p>`;
   stagger($("#exRows"));
@@ -373,6 +374,7 @@ async function loadExceptions() {
     try { await api(`/api/exceptions/${b.dataset.id}/resolve`, {method: "POST", json: {note}}); toast("Resolved."); counts(); loadExceptions(); }
     catch (err) { fail(err); }
   }));
+  $$("#exRows .src-btn").forEach(b => b.onclick = () => openSource("exceptions", b.dataset.eid, b.dataset.sid));
   $$("#exRows input.note").forEach(i => i.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); $(`#exRows button[data-id="${i.dataset.id}"]`).click(); } });
 }
 $$("#exStatus .chip").forEach(c => c.onclick = () => { exShow = c.dataset.s; loadExceptions().catch(fail); });
@@ -409,7 +411,9 @@ async function loadApprovals() {
 // Portfolio
 async function loadPortfolio() {
   if (!$("#pfRows").children.length) skel($("#pfRows"));
-  const rows = await api("/api/portfolio");
+  const [rows, all] = await Promise.all([api("/api/portfolio"), api("/api/positions")]);
+  const pid = new Map();  // the portfolio shows the latest row per fund and LP: the highest id on that date
+  all.forEach(p => { const k = [p.fund_name, p.lp_name, p.as_of_date].join("\u0000"); if (!(pid.get(k)?.id > p.id)) pid.set(k, p); });
   $("#pfSum").textContent = `${plural(rows.length, "position")} in ${plural(new Set(rows.map(r => r.fund_name)).size, "fund")}. Only rows that passed every check.`;
   const by = {};
   rows.forEach(r => { const t = by[r.currency] ||= {commitment: 0, nav: 0, unfunded: 0}; for (const k in t) t[k] += Number(r[k]); });
@@ -418,11 +422,56 @@ async function loadPortfolio() {
     (ccys.map(c => `<span class="ccy">${esc(c)}</span>` + ["commitment", "nav", "unfunded"].map(k => `<span class="fig" data-c="${c}" data-k="${k}" data-tip="${c} ${full(by[c][k])}">0</span>`).join("")).join("")
      || `<span class="ccy">—</span><span class="fig">0</span><span class="fig">0</span><span class="fig">0</span>`);
   $$("#pfFigs .fig[data-c]").forEach(el => countUp(el, by[el.dataset.c][el.dataset.k], compact.format));
-  $("#pfRows").innerHTML = rows.map(r => `<div class="tr"><span class="badge mono" data-tip="${esc(r.currency)}">${esc(r.currency.slice(0, 3))}</span>
+  $("#pfRows").innerHTML = rows.map(r => {
+    const p = pid.get([r.fund_name, r.lp_name, r.as_of_date].join("\u0000"));
+    return `<button class="tr" type="button" data-pid="${p?.id ?? ""}" data-sid="${p?.statement_id ?? ""}" aria-label="Source of ${esc(r.fund_name)}, ${esc(r.lp_name)}">
+      <span class="badge mono" data-tip="${esc(r.currency)}">${esc(r.currency.slice(0, 3))}</span>
       <span class="mid"><b>${esc(r.fund_name)}</b><small>${esc(r.lp_name)} · ${esc(r.as_of_date)}</small></span><span class="c">${esc(r.as_of_date)}</span>
-      <span class="amt" data-tip="Commitment ${full(r.commitment)}, unfunded ${full(r.unfunded)}">${compact.format(Number(r.nav))}</span></div>`).join("")
-    || `<p class="empty">No positions yet. Load a file and its clean rows appear here.</p>`;
+      <span class="amt src-tip" data-tip="NAV. Commitment ${full(r.commitment)}, unfunded ${full(r.unfunded)}">${compact.format(Number(r.nav))}</span></button>`;
+  }).join("") || `<p class="empty">No positions yet. Load a file and its clean rows appear here.</p>`;
+  $$("#pfRows button[data-pid]").forEach(b => {
+    b.onclick = () => b.dataset.pid && openSource("positions", b.dataset.pid, b.dataset.sid);
+    const amt = $(".src-tip", b);  // first hover asks where the figure came from: "From D7, Ending NAV"
+    amt.addEventListener("pointerenter", async () => {
+      if (amt.dataset.asked || !b.dataset.pid) return;
+      amt.dataset.asked = "1";
+      const f = await api(`/api/positions/${b.dataset.pid}/source`).then(s => s.fields.nav).catch(() => null);
+      amt.dataset.tip = (f ? `From ${f.cell}, ${f.header}. ` : "Source not recorded. ") + amt.dataset.tip.replace(/^NAV\. /, "");
+      if (amt.matches(":hover")) tipShow(amt);
+    });
+  });
   stagger($("#pfRows"));
+}
+
+// Source (WO-8): the cell each figure was read from, the rows around it, and the original file
+async function openSource(kind, id, sid) {
+  const body = openSheet("Source", `<p class="empty">Reading the file…</p>`, "drawer");
+  let s;
+  try { s = await api(`/api/${kind}/${id}/source`); }
+  catch (err) {
+    body.innerHTML = `<div class="src-none">${state("file", "", "Not recorded")}<p><b>Source not recorded</b><br><span class="dim">${esc(err.message)}</span></p></div>` +
+      (sid ? `<a class="btn white small full" href="/api/statements/${esc(sid)}/file" download>${ic("export")}Download original</a>` : "");
+    drawIcons(body); return;
+  }
+  const exc = kind === "exceptions", byCol = new Map(Object.entries(s.fields).map(([f, x]) => [x.column, f]));
+  const failed = f => exc && s.fields[f].value === null;
+  const head = `<tr><th></th>${s.context.columns.map(c => `<th><span class="col">${esc(c.column)}</span>${esc(c.header)}</th>`).join("")}</tr>`;
+  const rows = s.context.rows.map(r => {
+    const on = r.source_row === s.source_row;
+    return `<tr class="${on ? "on" : ""}"><th>${r.source_row}</th>${r.cells.map((v, i) => {
+      const f = on && byCol.get(s.context.columns[i].column);
+      return `<td class="${f ? (failed(f) ? "bad" : "mapped") : ""}">${f ? `<small>${esc(LABELS[f] || f)}</small>` : ""}${v == null ? "" : esc(v)}</td>`;
+    }).join("")}</tr>`;
+  }).join("");
+  body.innerHTML = `<div class="kv"><span>File</span><b>${esc(s.filename)}</b></div><div class="kv"><span>Administrator</span><b>${esc(s.administrator)}</b></div>
+    ${s.sheet ? `<div class="kv"><span>Sheet</span><b>${esc(s.sheet)}</b></div>` : ""}<div class="kv"><span>Row</span><b>${s.source_row}</b></div>
+    ${exc ? `<p class="msg">${s.problems.map(p => esc(p[1])).join(" ")}</p>` : ""}
+    <div class="src-grid" tabindex="0" role="region" aria-label="Rows ${s.context.rows[0].source_row} to ${s.context.rows.at(-1).source_row} of the file"><table>${head}${rows}</table></div>
+    <div class="src-list"><div class="thead"><span>Field</span><span>Cell</span><span>File says</span><span>Loaded as</span></div>
+    ${Object.entries(s.fields).map(([f, x]) => `<div class="${failed(f) ? "bad" : ""}"><span>${esc(LABELS[f] || f)}</span><span class="mono" data-tip="${esc(x.header)}">${esc(x.cell)}</span>
+      <span>${x.raw === "" ? `<i class="dim">blank</i>` : esc(x.raw)}</span><span>${x.value == null ? (failed(f) ? "did not load" : "–") : esc(x.value)}</span></div>`).join("")}</div>
+    <a class="btn white small full" href="/api/statements/${s.statement_id}/file" download>${ic("export")}Download original</a>`;
+  drawIcons(body);
 }
 
 // Pricing: roll NAV forward from a reference date to closing, then price bids as % of that NAV
@@ -487,10 +536,11 @@ async function renderPricing() {
   const top = Math.max(n("nav_reference"), n("nav_reference") + n("calls_since"), n("adjusted_nav"), 1);
   const pc = v => Math.max(0, v / top * 100) + "%";
   const was = Object.fromEntries($$("#prFall .v").map(e => [e.dataset.k, e.dataset.v]));  // count on from the figure shown, not from 0
-  const row = (op, k, v, bar, cls = "") => `<div class="fall-row ${cls}"><span class="op">${op}</span><span class="k">${k}</span><span class="v" data-k="${k}" data-v="${was[k] || 0}" data-n="${v}">${money(was[k] || 0)}</span>${bar || ""}</div>`;
+  const row = (op, k, v, bar, cls = "", label = k) => `<div class="fall-row ${cls}"><span class="op">${op}</span><span class="k">${label}</span><span class="v" data-k="${k}" data-v="${was[k] || 0}" data-n="${v}">${money(was[k] || 0)}</span>${bar || ""}</div>`;
   const bar = (cls, a, w) => `<span class="bar ${cls}"><i data-a="${pc(a)}" data-w="${pc(w)}"></i></span>`;
   $("#prFall").innerHTML = `<span class="micro">${esc(r.currency)} · ${r.reference_date} to ${r.close_date}</span>` +
-    row("", "NAV at reference", r.nav_reference, bar("", 0, n("nav_reference"))) +
+    row("", "NAV at reference", r.nav_reference, bar("", 0, n("nav_reference")), "",
+        r.reference_position_id ? `<button class="link" type="button" id="prSrc" data-tip="Where this NAV is in the file">NAV at reference</button>` : undefined) +
     row("+", "Calls since", r.calls_since, bar("up", n("nav_reference"), n("calls_since"))) +
     row("−", "Distributions since", r.distributions_since, bar("down", n("nav_reference") + n("calls_since") - n("distributions_since"), n("distributions_since"))) +
     row("=", "Adjusted NAV", r.adjusted_nav, bar("sum", 0, n("adjusted_nav")), "total") +
@@ -498,6 +548,7 @@ async function renderPricing() {
     r.warnings.map(w => `<p class="warn" data-tip="${esc(w)}">${ic("warning")} ${esc(w.split(":")[0])}</p>`).join("");
   requestAnimationFrame(() => $$("#prFall .bar i").forEach(i => { i.style.setProperty("--a", i.dataset.a); i.style.setProperty("--w", i.dataset.w); }));
   $$("#prFall .v[data-n]").forEach(el => countUp(el, Number(el.dataset.n), money));
+  if ($("#prSrc")) $("#prSrc").onclick = () => openSource("positions", r.reference_position_id);
   // notices outside the window stay in the list, dimmed, with the reason they do not count
   const counted = new Set(r.flows.map(f => f.source)), L = r.latest_reported?.as_of_date || r.reference_date;
   const why = n => n.date > r.close_date ? "after closing" : n.date <= r.reference_date ? "before the reference date" : `covered by the ${L} statement`;

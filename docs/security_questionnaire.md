@@ -47,7 +47,8 @@ Short answers to what a bank's vendor review usually asks, for this version of t
     can sit in a `.env` file next to the code (gitignored); the served app reads it at start, a variable already
     set in the environment wins, and values are never logged.
 11. **Are the validation rules AI-driven?** No. All seven rules are coded with `Decimal` arithmetic.
-12. **Is there an audit trail?** Yes: sign-ins and sign-outs (including idle and 8-hour sign-outs), uploads
+12. **Is there an audit trail?** Yes: sign-ins and sign-outs (including idle and 8-hour sign-outs), downloads of an
+    original file (`file_downloaded`), uploads
     (including rejected ones with the reason), duplicate files, mapping suggestions, confirmations, submissions,
     approvals and rejections, processing, resolutions, settings changes, exports and webhook events, with the
     user and the request id of the call that caused it. An admin can download the client's entries as a zip

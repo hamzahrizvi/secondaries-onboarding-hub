@@ -70,3 +70,9 @@ statement after the administrator's mapping changes; old-style rows -> 404 messa
 and audit; tenant isolation for all three endpoints; viewer role allowed; rollforward reference_position_id.
 
 Hand-back: commit hash, exact test counts.
+
+## Clarifications (22 Dec 2026)
+
+1. `context.columns` includes every column up to the last header column, blank-header ones too, with header
+   `""`, so the grid lines up with Excel letters; their cells appear in `context.rows`.
+2. `fields[f].value` is null when the mapped cell is blank, even if the position stores 0.00 or similar for it.

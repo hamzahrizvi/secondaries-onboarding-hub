@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
+from openpyxl.utils import get_column_letter
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictFloat, StrictInt, StrictStr, StringConstraints
@@ -111,7 +112,10 @@ MIGRATIONS = ["ALTER TABLE audit ADD COLUMN request_id TEXT", "ALTER TABLE state
               "ALTER TABLE statements ADD COLUMN pending_by TEXT", "ALTER TABLE statements ADD COLUMN pending_by_id TEXT",
               "ALTER TABLE held_hooks ADD COLUMN webhook_id INTEGER",
               # WO-7: every header a mapping was confirmed with (unused ones too), and a waiting file's column drift
-              "ALTER TABLE mappings ADD COLUMN headers_json TEXT", "ALTER TABLE statements ADD COLUMN drift_json TEXT"]
+              "ALTER TABLE mappings ADD COLUMN headers_json TEXT", "ALTER TABLE statements ADD COLUMN drift_json TEXT",
+              # WO-8: where each loaded row came from, and the mapping a statement was processed with
+              "ALTER TABLE positions ADD COLUMN source_row INTEGER", "ALTER TABLE exceptions ADD COLUMN source_row INTEGER",
+              "ALTER TABLE statements ADD COLUMN processed_json TEXT"]
 
 
 def read_env(path: Path) -> dict:
@@ -395,10 +399,13 @@ def roll(con, tenant: str, fund, lp, reference_date, close_date) -> dict:
     c = day(close_date, "closing date") if close_date else datetime.now(UTC).date()
     if c < r:
         raise HTTPException(422, "The closing date is before the reference date.")
+    held = interest_positions(con, tenant, fund, lp)
     try:
-        return pricing.roll_forward(interest_positions(con, tenant, fund, lp), interest_flows(con, tenant, fund, lp), r, c)
+        out = pricing.roll_forward(held, interest_flows(con, tenant, fund, lp), r, c)
+        # the same position roll_forward priced from (on one date the later row wins)
+        return out | {"reference_position_id": next((p["id"] for p in reversed(held) if p["as_of_date"] == r), None)}
     except LookupError:
-        held = sorted({p["as_of_date"].isoformat() for p in interest_positions(con, tenant, fund, lp)}, reverse=True)
+        held = sorted({p["as_of_date"].isoformat() for p in held}, reverse=True)
         raise HTTPException(404, f"No loaded position for this fund and LP on {r.isoformat()}."
                             + (f" Loaded: {', '.join(held)}." if held else "")) from None
     except ValueError as e:
@@ -418,7 +425,7 @@ def audit_entries(con, tenant: str) -> list[dict]:
 
 def position_view(r) -> dict:
     out = {k: r[k] for k in ("id", "statement_id", "fund_name", "lp_name", "as_of_date", "currency")}
-    return out | {f: ingest.money_str(r[f]) for f in ingest.MONEY}
+    return out | {f: ingest.money_str(r[f]) for f in ingest.MONEY} | {"source_row": r["source_row"]}
 
 
 def exception_view(r) -> dict:
@@ -427,7 +434,30 @@ def exception_view(r) -> dict:
             "rules": sorted({c for c, _ in problems}), "reasons": [m for _, m in problems],
             "reasons_by_rule": {c: " ".join(m for cc, m in problems if cc == c) for c, _ in problems},
             "raw": json.loads(r["raw_json"]), "status": r["status"], "resolution_note": r["resolution_note"],
-            "resolved_by": r["resolved_by"], "resolved_at": r["resolved_at"]}
+            "resolved_by": r["resolved_by"], "resolved_at": r["resolved_at"], "source_row": r["source_row"]}
+
+
+def source_view(st, g: dict, src: int, values: dict) -> dict:
+    """WO-8: where a loaded row's figures came from. values: the canonical value per field (None: failed to parse)."""
+    used, named = json.loads(st["processed_json"]), dict(g["columns"])
+    index = {h: i for i, h in named.items()}
+    cols = [(i, named.get(i, "")) for i in range(max(named) + 1)]  # blank-header columns too, so letters line up
+    k = next(j for j, (s, _) in enumerate(g["rows"]) if s == src)
+    cell = lambda r, i: ingest.text(r[i]) if i < len(r) else ""
+    row, letter = g["rows"][k][1], get_column_letter
+    by_field = {t: h for h, t in used["mapping"].items() if t and h in index}
+    fields = {}
+    for f in ingest.FIELDS:  # schema order; only the fields this statement mapped
+        if f in by_field:
+            h, i = by_field[f], index[by_field[f]]
+            raw = cell(row, i)
+            fields[f] = {"cell": f"{letter(i + 1)}{src}", "column": letter(i + 1), "header": h, "raw": raw,
+                         "value": values.get(f) if raw != "" else None}
+    return {"statement_id": st["id"], "filename": st["filename"], "administrator": st["administrator"], "sheet": g["sheet"],
+            "source_row": src, "fields": fields,
+            "context": {"columns": [{"column": letter(i + 1), "header": h} for i, h in cols],
+                        "rows": [{"source_row": s, "cells": [cell(r, i) or None for i, _ in cols]}
+                                 for s, r in g["rows"][max(0, k - 2):k + 3]]}}
 
 
 # ---- core ----
@@ -450,7 +480,7 @@ def mapping_problem(mapping: dict, headers: list[str], date_format: str) -> str 
 
 def check(rows: list, mapping: dict, date_format: str, dec: str) -> list:
     """Row checks need no database, so they run before the app lock is taken: [(row, cells, values, problems)]."""
-    return [(n, cells, *ingest.check_row(cells, mapping, date_format, dec)) for n, cells in rows]
+    return [(n, cells, *ingest.check_row(cells, mapping, date_format, dec), src) for n, cells, src in rows]
 
 
 def stored_rows(st) -> list:
@@ -458,14 +488,15 @@ def stored_rows(st) -> list:
     return ingest.read_table(st["content"], st["filename"])[1]
 
 
-def process(con, st, checked: list) -> tuple[int, int]:
-    """Under the lock: the duplicate rule against loaded positions, then the inserts. Returns (positions, exceptions)."""
+def process(con, st, checked: list, used: dict) -> tuple[int, int]:
+    """Under the lock: the duplicate rule against loaded positions, then the inserts. Returns (positions, exceptions).
+    used: the {"mapping", "date_format", "decimal"} the rows were read with, kept on the statement (WO-8)."""
     key = lambda f, l, d: (" ".join(f.split()).casefold(), " ".join(l.split()).casefold(), d)
     loaded = {key(r["fund_name"], r["lp_name"], r["as_of_date"]): r["statement_id"]
               for r in con.execute("SELECT fund_name, lp_name, as_of_date, statement_id FROM positions WHERE tenant = ?", (st["tenant"],))}
     seen, pos, exc = set(), [], []
     cols = ["fund_name", "lp_name", "as_of_date", "currency", *ingest.MONEY]
-    for n, cells, v, problems in checked:
+    for n, cells, v, problems, src in checked:
         if all(f in v for f in ("fund_name", "lp_name", "as_of_date")):
             k = key(v["fund_name"], v["lp_name"], v["as_of_date"].isoformat())
             if k in seen or k in loaded:
@@ -473,14 +504,14 @@ def process(con, st, checked: list) -> tuple[int, int]:
                                  else f"Same fund, LP and date are already loaded from file {loaded[k]}."))
             seen.add(k)
         if problems:
-            exc.append((st["tenant"], st["id"], n, json.dumps(problems), json.dumps({h: ingest.text(c) for h, c in cells.items()})))
+            exc.append((st["tenant"], st["id"], n, json.dumps(problems), json.dumps({h: ingest.text(c) for h, c in cells.items()}), src))
         else:
-            pos.append((st["tenant"], st["id"], *[v[c].isoformat() if c == "as_of_date" else str(v[c]) for c in cols]))
-    con.executemany("INSERT INTO exceptions (tenant, statement_id, row_number, problems_json, raw_json) VALUES (?,?,?,?,?)", exc)
-    con.executemany(f"INSERT INTO positions (tenant, statement_id, {', '.join(cols)}) VALUES (?,?{',?' * len(cols)})", pos)
+            pos.append((st["tenant"], st["id"], src, *[v[c].isoformat() if c == "as_of_date" else str(v[c]) for c in cols]))
+    con.executemany("INSERT INTO exceptions (tenant, statement_id, row_number, problems_json, raw_json, source_row) VALUES (?,?,?,?,?,?)", exc)
+    con.executemany(f"INSERT INTO positions (tenant, statement_id, source_row, {', '.join(cols)}) VALUES (?,?,?{',?' * len(cols)})", pos)
     npos, nexc = len(pos), len(exc)
-    con.execute("UPDATE statements SET status = 'processed', positions = ?, exceptions = ? WHERE id = ?",
-                (npos, nexc, st["id"]))
+    con.execute("UPDATE statements SET status = 'processed', positions = ?, exceptions = ?, processed_json = ? WHERE id = ?",
+                (npos, nexc, json.dumps(used), st["id"]))
     return npos, nexc
 
 
@@ -561,8 +592,8 @@ def announce(request: Request, con, u: dict, sid: int, event: dict) -> None:
             deliver(request.app, con, u["tenant"], actor(u), sid, body, audit.request_id.get())
 
 
-def processed(request: Request, con, u: dict, st, checked: list, how: str) -> dict:
-    npos, nexc = process(con, st, checked)
+def processed(request: Request, con, u: dict, st, checked: list, how: str, used: dict) -> dict:
+    npos, nexc = process(con, st, checked, used)
     audit.log(con, u["tenant"], actor(u), "statement_processed",
               {"statement_id": st["id"], "positions": npos, "exceptions": nexc, "mapping": how})
     announce(request, con, u, st["id"], {"event": "statement.processed", "statement_id": st["id"], "tenant": u["tenant"],
@@ -785,14 +816,15 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             reject(422, str(e))
         if not rows:
             reject(422, "The file has no data rows.")
-        sample = [cells for _, cells in rows[:3]]
+        sample = [cells for _, cells, _ in rows[:3]]
         with tx(app_) as con:
             saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()
         drifted = None
         if saved and same_headers(headers, saved_headers(saved)):  # loads straight away: check rows now
             by = {ingest.norm(h): t for h, t in json.loads(saved["mapping_json"]).items()}
-            checked = check(rows, {h: by[ingest.norm(h)] for h in headers if ingest.norm(h) in by},
-                            saved["date_format"], saved["decimal"])
+            used = {"mapping": {h: by[ingest.norm(h)] for h in headers if ingest.norm(h) in by},
+                    "date_format": saved["date_format"], "decimal": saved["decimal"]}
+            checked = check(rows, used["mapping"], used["date_format"], used["decimal"])
         else:
             drifted, saved = saved, None
         with tx(app_) as con:
@@ -808,7 +840,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
                       {"statement_id": st["id"], "filename": name, "administrator": adm, "sha256": sha, "rows": len(rows)})
             same = lambda m: m and [m[k] for k in ("mapping_json", "date_format", "decimal")] == [saved[k] for k in ("mapping_json", "date_format", "decimal")]
             if saved and same(con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()):
-                return JSONResponse(processed(request, con, u, st, checked, "saved"), status_code=201)
+                return JSONResponse(processed(request, con, u, st, checked, "saved", used), status_code=201)
         suggestion = None
         if app_.state.llm:
             try:
@@ -841,6 +873,38 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     @app.get("/api/statements/{sid}")
     def get_statement(sid: str, u: dict = Depends(who), con=DB):
         return statement_view(owned(con, "statements", sid, u["tenant"]))
+
+    @app.get("/api/statements/{sid}/file")
+    def statement_file(sid: str, u: dict = Depends(who), con=DB):
+        st = owned(con, "statements", sid, u["tenant"])  # any role of the client; a discarded file too
+        audit.log(con, u["tenant"], actor(u), "file_downloaded", {"statement_id": st["id"], "filename": st["filename"]})
+        safe = re.sub(r"[^A-Za-z0-9._ -]", "_", st["filename"]).strip(" .") or "statement"
+        return Response(st["content"], media_type="application/octet-stream",
+                        headers={"Content-Disposition": f'attachment; filename="{safe}"', "X-Content-Type-Options": "nosniff"})
+
+    def source_of(request: Request, table: str, oid: str, u: dict) -> tuple:
+        """(row, statement, file grid) for a position or an exception of this client; the file is read outside the lock."""
+        with tx(request.app) as con:
+            row = owned(con, table, oid, u["tenant"])
+            if row["source_row"] is None:
+                raise HTTPException(404, "Source not recorded for rows loaded before this version.")
+            st = con.execute("SELECT * FROM statements WHERE id = ?", (row["statement_id"],)).fetchone()
+        return row, st, ingest.grid(st["content"], st["filename"])
+
+    @app.get("/api/positions/{pid}/source")
+    def position_source(pid: str, request: Request, u: dict = Depends(who)):
+        row, st, g = source_of(request, "positions", pid, u)
+        return {"position_id": row["id"]} | source_view(st, g, row["source_row"], position_view(row))
+
+    @app.get("/api/exceptions/{eid}/source")
+    def exception_source(eid: str, request: Request, u: dict = Depends(who)):
+        row, st, g = source_of(request, "exceptions", eid, u)
+        used = json.loads(st["processed_json"])
+        cells = dict(next(c for _, c, s in ingest.read_table(st["content"], st["filename"])[1] if s == row["source_row"]))
+        v, _ = ingest.check_row(cells, used["mapping"], used["date_format"], used["decimal"])
+        values = {f: x.isoformat() if f == "as_of_date" else ingest.money_str(x) if f in ingest.MONEY else x for f, x in v.items()}
+        return ({"exception_id": row["id"]} | source_view(st, g, row["source_row"], values)
+                | {"problems": sorted(json.loads(row["problems_json"]), key=lambda p: p[0])})
 
     def open_for_mapping(con, sid: str, u: dict):
         st = owned(con, "statements", sid, u["tenant"])
@@ -884,7 +948,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         save_mapping(con, u["tenant"], st, mapping, new["date_format"], new["decimal"], u["user"])
         audit.log(con, u["tenant"], actor(u), "mapping_confirmed", {"statement_id": st["id"], "administrator": st["administrator"],
                   "mapping": mapping, "date_format": new["date_format"], "decimal": new["decimal"]})
-        return processed(request, con, u, st, checked, "confirmed")
+        return processed(request, con, u, st, checked, "confirmed", new)
 
     def waiting(con, sid: str, u: dict, loads: bool):
         st = owned(con, "statements", sid, u["tenant"])
@@ -911,7 +975,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             audit.log(con, u["tenant"], actor(u), "mapping_approved", {"statement_id": st["id"], "administrator": st["administrator"],
                       "submitted_by": st["pending_by"], "submitted_by_id": st["pending_by_id"], "approved_by": u["user"],
                       "approved_by_id": u["uid"], "note": body.note} | p)
-            return processed(request, con, u, st, checked, "approved")
+            return processed(request, con, u, st, checked, "approved", p)
 
     @app.post("/api/statements/{sid}/reject")
     def reject_mapping(sid: str, body: ResolveIn, u: dict = Depends(writer), con=DB):

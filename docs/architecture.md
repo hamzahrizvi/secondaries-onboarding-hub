@@ -43,6 +43,12 @@ suggester never sees more than the headers and three rows, and whatever it retur
 target fields. A person confirms; the mapping is validated (known targets, no target twice, every required
 field mapped, a real `strptime` format) and saved, replacing the old one.
 
+**Source of a figure (WO-8).** Each position and exception records its source row (the row number Excel shows,
+blank rows above the header counted; for CSV the record number), and each processed statement keeps the
+mapping, date format and decimal mark it was processed with. The source endpoints read the stored file again,
+outside the lock, to show the cell, its raw text and the rows around it, so a later change to the saved mapping
+never moves where an old figure points.
+
 **Checks.** Every row is parsed with `Decimal` (never float) and checked against all rules, R0 to R6, with a
 1.00 tolerance on money checks. A row that breaks anything goes to `exceptions` with every rule code, a plain
 reason per problem and the raw cells; it is never dropped. Clean rows go to `positions`. Duplicates (R5)
