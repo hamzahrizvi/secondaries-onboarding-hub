@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 SAMPLES = ROOT / "samples"
 
-from hub.main import create_app  # noqa: E402
+from hub.main import create_app, wait_webhooks  # noqa: E402
 
 HEAD = ["Fund", "Investor", "Date", "Ccy", "Commitment", "Paid In", "Distributions", "NAV", "Unfunded",
         "Opening NAV", "Period Contributions", "Period Distributions", "Period Gains"]
@@ -49,6 +49,7 @@ def load(c, data: bytes, name="s.csv", administrator="Test Admin"):
         r = c.post(f"/api/statements/{j['id']}/mapping", json=j["suggestion"])
         assert r.status_code == 200, r.text
         j = r.json()
+    assert wait_webhooks(c.app)  # sends run on their own pool after the response
     return j
 
 

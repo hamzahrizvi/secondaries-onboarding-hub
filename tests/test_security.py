@@ -63,38 +63,25 @@ def test_row_cap_is_422_and_audited(login, monkeypatch):
     assert audit_types(c).count("upload_rejected") == 2
 
 
-# 2. webhooks: lock released, total deadline, cap of 5
-def test_webhook_sent_after_lock_released(app, login):
-    seen = []
-    app.state.webhook_sender = lambda url, body, headers: seen.append(app.state.lock.locked())
+# 2. webhooks: sent on their own pool, never on the request thread (deadline and flood tests are in test_wo3.py)
+def test_webhook_sent_on_pool_after_response(app, login):
+    gate, seen = threading.Event(), []
+
+    def sender(url, body, headers):
+        seen.append(threading.current_thread().name)
+        gate.wait(5)
+
+    app.state.webhook_sender = sender
     c = login(role="admin")
     c.post("/api/webhooks", json={"url": "https://acme.test/h"})
-    load(c, csv_bytes(GOOD))
-    assert seen == [False]
-
-
-def test_slow_webhook_has_total_deadline_and_does_not_block_others(app, login, monkeypatch):
-    monkeypatch.setattr(hm, "WEBHOOK_DEADLINE", 0.5)
-    app.state.webhook_sender = lambda url, body, headers: time.sleep(3)
-    a = login(role="admin")
-    b = login(user="bob", tenant="globex")
-    a.post("/api/webhooks", json={"url": "https://acme.test/h"})
-    done = {}
-
-    def slow_upload():
-        t = time.monotonic()
-        done["r"] = load(a, csv_bytes(GOOD))
-        done["t"] = time.monotonic() - t
-
-    th = threading.Thread(target=slow_upload)
-    th.start()
-    time.sleep(0.2)
     t = time.monotonic()
-    assert b.get("/api/positions").status_code == 200
-    assert time.monotonic() - t < 0.3  # other tenant not stuck behind the webhook
-    th.join()
-    assert done["r"]["positions"] == 1 and done["t"] < 2.0
-    assert "webhook_failed" in audit_types(a)
+    r = upload(c, csv_bytes(GOOD))
+    j = c.post(f"/api/statements/{r.json()['id']}/mapping", json=r.json()["suggestion"]).json()
+    assert j["status"] == "processed" and time.monotonic() - t < 2  # answered while the send is still blocked
+    assert "webhook_sent" not in audit_types(c)
+    gate.set()
+    assert hm.wait_webhooks(app)
+    assert seen and seen[0].startswith("webhook") and "webhook_sent" in audit_types(c)
 
 
 def test_webhook_cap(login):

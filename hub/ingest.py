@@ -38,27 +38,27 @@ SYNONYMS = {
     "currency": "currency ccy curr currencycode waehrung whrg fundcurrency",
     "commitment": "commitment totalcommitment capitalcommitment commitmentamount zeichnungsbetrag kapitalzusage zusage "
                   "committedcapital commitments gesamtzusage",
-    "contributions": "contributions cumulativecontributions paidin paidincapital cumulativepaidin cumulativecalled called "
+    "contributions": "contributions contributionsitd itdcapitalcontributions capitalcontributionsitd cumulativecontributedcapital totalpaidincapital cumulativecontributions paidin paidincapital cumulativepaidin cumulativecalled called "
                      "calledcapital totalcontributions einzahlungen einzahlungenkumuliert abrufekumuliert "
                      "kumulierteeinzahlungen drawn drawncapital contributedcapital capitalcalled itdcontributions",
-    "distributions": "distributions cumulativedistributions totaldistributions cumulativedistributed distributed "
+    "distributions": "distributions distributionsitd itdcapitaldistributions capitaldistributionsitd totaldistributionsitd cumulativedistributions totaldistributions cumulativedistributed distributed "
                      "ausschuettungen ausschuettungenkumuliert kumulierteausschuettungen itddistributions",
-    "nav": "nav closingnav endingnav netassetvalue closingcapitalaccount endingcapitalaccount capitalaccount navende "
+    "nav": "nav endingcapitalbalance endingaccountbalance closingcapitalbalance closingaccountbalance endingnavnetofincentiveallocation endingpartnerscapital endingbalancenav closingnav endingnav netassetvalue closingcapitalaccount endingcapitalaccount capitalaccount navende "
            "nettoinventarwert closingbalance endingbalance navclose fairvalue endnav",
-    "unfunded": "unfunded unfundedcommitment remainingcommitment uncalled uncalledcommitment offenezusage nichtabgerufen "
+    "unfunded": "unfunded remainingunfundedcommitment unfundedcommitmentremaining remainingcommitmentunfunded endingunfundedcommitment unfundedcommitment remainingcommitment uncalled uncalledcommitment offenezusage nichtabgerufen "
                 "restzusage outstandingcommitment opencommitment unfundedamount",
-    "opening_nav": "openingnav beginningnav startnav openingcapitalaccount beginningcapitalaccount navanfang anfangsnav "
+    "opening_nav": "openingnav beginningcapitalbalance beginningaccountbalance openingcapitalbalance openingaccountbalance beginningnavnetofincentiveallocation beginningpartnerscapital beginningnav startnav openingcapitalaccount beginningcapitalaccount navanfang anfangsnav "
                    "openingbalance beginningbalance priornav startingnav",
-    "period_contributions": "periodcontributions contributionsperiod contributionsintheperiod calledinperiod periodcalls "
+    "period_contributions": "periodcontributions capitalcontributionsqtd qtdcapitalcontributions contributionsqtdcashandnoncash contributionscashandnoncash contributionscashnoncash capitalcontributionsperiod contributionsforperiod contributionsperiod contributionsintheperiod calledinperiod periodcalls "
                             "qtdcontributions contributionsqtd einzahlungenperiode periodeneinzahlungen "
                             "capitalcalledinperiod contributionsthisperiod quartercontributions",
-    "period_distributions": "perioddistributions distributionsperiod distributionsintheperiod distributedinperiod "
+    "period_distributions": "perioddistributions capitaldistributionsqtd qtdcapitaldistributions distributionsqtdcashandnoncash distributionscashandnoncash distributionscashnoncash capitaldistributionsperiod distributionsforperiod distributionsperiod distributionsintheperiod distributedinperiod "
                             "qtddistributions distributionsqtd ausschuettungenperiode periodenausschuettungen "
                             "distributionsthisperiod quarterdistributions",
-    "period_gains": "periodgains gains netgain netgainloss gainloss investmentgainloss unrealisedgain unrealizedgain "
+    "period_gains": "periodgains totalnetincomeloss netincomeloss netincreaseinpartnerscapital netchangeincapital qtdnetgainloss totalgainloss gains netgain netgainloss gainloss investmentgainloss unrealisedgain unrealizedgain "
                     "valuechange wertaenderung wertaenderungperiode ergebnis periodenergebnis performance netincome pnl "
                     "profitloss gainslosses changeinvalue periodgainloss",
-    "recallable_distributions": "recallabledistributions recallable recallabledist recallableamount "
+    "recallable_distributions": "recallabledistributions recallabledistributionsitd recallabledistributionsqtd recallablecapital distributionssubjecttorecall recallable recallabledist recallableamount "
                                 "rueckrufbareausschuettungen wiederabrufbar",
 }
 _LOOKUP = {syn: target for target, words in SYNONYMS.items() for syn in words.split()}

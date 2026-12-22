@@ -2,29 +2,36 @@
 
 ```mermaid
 flowchart LR
-    U[Analyst browser<br/>hub/static/index.html] -- session cookie --> API
+    U[Analyst browser<br/>index.html + app.js + app.css] -- session cookie --> API
     IdP[Client IdP<br/>OIDC + PKCE] -. ID token .-> API
     subgraph API[FastAPI app, hub/main.py]
-        A[Auth and roles<br/>tenant from session] --> UP[Upload<br/>sha256 dedupe]
+        MW[Request id + security headers] --> A[Auth, roles, idle sign-out<br/>tenant from session]
+        A --> UP[Upload<br/>pause check, zip size, sha256 dedupe]
         UP --> SUG[Mapping suggestion<br/>synonyms + difflib, or LLM]
         SUG --> MAP[Confirmed mapping<br/>saved per tenant + administrator]
+        MAP -- changed, two-person on --> APR[Awaiting approval<br/>second user approves]
+        APR --> RUN
         UP -- known administrator --> RUN
         MAP --> RUN[Row checks R0-R6<br/>hub/ingest.py]
         RUN --> POS[(positions)]
         RUN --> EXC[(exceptions)]
-        RUN --> WH[Webhook sender<br/>HMAC-SHA256]
+        RUN -- paused --> HELD[(held hooks)]
         AUD[Audit log<br/>hash chain, hub/audit.py]
     end
+    RUN -- submit, return --> POOL[Webhook pool<br/>16 workers, 5 in flight per client,<br/>5 s wall clock, HMAC-SHA256]
+    HELD -- intake resumed --> POOL
     SUG -. headers + 3 sample rows .-> LLM[(Optional LLM)]
     POS --> R[REST read API]
-    WH --> C[Client system]
-    UP & MAP & RUN & EXC & WH --> AUD
+    POOL --> C[Client system]
+    UP & MAP & APR & RUN & EXC & POOL --> AUD
     API --- DB[(SQLite file)]
 ```
 
 One FastAPI process with one SQLite file. Four small modules: `main.py` (routes, auth, processing),
 `ingest.py` (file reading, mapping suggestion, number and date parsing, rules), `audit.py` (hash chain) and
-`oidc.py` (SSO). No ORM, no front-end build: the UI is one static HTML page that calls the same API.
+`oidc.py` (SSO). No ORM, no front-end build: the UI is one static HTML page with one script and one style
+sheet (no inline code, so the CSP needs no `unsafe-inline`), calling the same API. The served app reads a
+`.env` next to the code at start; apps built by `create_app()` in tests read the real environment only.
 
 **Flow.** An upload is hashed; the same bytes from the same client return the earlier statement and nothing
 is loaded twice. If the client has a saved mapping for that administrator and every mapped column is in
@@ -46,7 +53,15 @@ resolve), `read_only` (GET only).
 One chain for all clients; each client reads its own entries; verify walks the whole chain and also checks
 the autoincrement counter so removed newest entries are caught.
 
+**Webhooks.** Processing a file hands one job per webhook to a separate thread pool and returns; no request
+thread ever waits on a receiver. A worker sends (5 second wall clock, headers included, body never read),
+then takes the lock only to write `webhook_sent` or `webhook_failed`. Each client may have 5 jobs queued or
+running; beyond that a send is skipped and logged, so one client's slow receivers fill at most 5 of the 16
+workers. While a client's intake is paused, payloads wait in `held_hooks` and go out when it resumes.
+
+**Request ids.** Middleware gives every request an id, returns it in `X-Request-ID` and error bodies, and puts it
+in a context variable that the audit writer adds to each entry (and into the entry's hash).
+
 **Limits.** One process-wide lock serialises database work; it is released as soon as a handler returns.
-Webhooks go out afterwards as background tasks, each with a 5 second total deadline, so a slow receiver never
-holds the lock. That is fine for a handful of analysts; the step up is Postgres with row-level tenancy and a
-job queue for processing and webhooks.
+That is fine for a handful of analysts; the step up is Postgres with row-level tenancy and a job queue for
+processing and webhooks. Three clients with slow receivers at once would fill 15 of the 16 webhook workers.

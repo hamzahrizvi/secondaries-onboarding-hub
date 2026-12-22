@@ -4,14 +4,21 @@ from __future__ import annotations
 import functools
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import sqlite3
+import statistics
 import threading
+import time
+import uuid
+import zipfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
@@ -20,9 +27,12 @@ from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StringConstraints
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import audit, ingest
@@ -30,12 +40,26 @@ from .oidc import OIDC
 
 log = logging.getLogger("hub")
 MAX_BYTES = 5 * 1024 * 1024
+MAX_UNZIPPED = 50 * 1024 * 1024  # an .xlsx is a zip: the sum of its members' declared sizes
 MAX_WEBHOOKS = 5
-WEBHOOK_DEADLINE = 5.0  # seconds, total, per delivery
-# ponytail: a receiver that dribbles bytes keeps one worker busy until httpx's per-phase timeouts give up;
-# the request has long returned by then. Pool size caps how many such sends run at once.
-_webhook_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="webhook")
+MAX_IN_FLIGHT = 5  # webhook sends queued or running per tenant; more are skipped and audited
+WEBHOOK_DEADLINE = 5.0  # seconds of wall clock per send, headers included
+IDLE_SECONDS = 30 * 60
+MAX_SESSION_SECONDS = 8 * 3600
+# ponytail: one pool for every tenant. With 5 in flight each, three slow tenants at once fill 15 of 16 workers;
+# a fourth tenant's hooks would then wait up to WEBHOOK_DEADLINE. Raise max_workers if that gets real.
+_webhook_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="webhook")
 STATIC = Path(__file__).parent / "static"
+ROOT = Path(__file__).resolve().parent.parent
+RID_OK = re.compile(r"[A-Za-z0-9._:-]{8,64}")
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
+       "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+# /docs loads Swagger UI from jsDelivr and runs one inline script
+DOCS_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: https://fastapi.tiangolo.com; "
+            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+           "Permissions-Policy": "camera=(), microphone=(), geolocation=()"}
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
 SCHEMA = """
@@ -61,8 +85,31 @@ CREATE TABLE IF NOT EXISTS webhooks (
   id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, url TEXT NOT NULL, secret TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, tenant TEXT NOT NULL, actor TEXT NOT NULL,
-  type TEXT NOT NULL, payload_json TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+  type TEXT NOT NULL, payload_json TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL, request_id TEXT);
+CREATE TABLE IF NOT EXISTS settings (
+  tenant TEXT PRIMARY KEY, intake_paused INTEGER NOT NULL DEFAULT 0, two_person_mapping INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS held_hooks (
+  id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, actor TEXT NOT NULL, statement_id INTEGER NOT NULL,
+  body BLOB NOT NULL, request_id TEXT);
 """
+# Columns added after WO-1: added to an older database on start.
+MIGRATIONS = ["ALTER TABLE audit ADD COLUMN request_id TEXT", "ALTER TABLE statements ADD COLUMN pending_json TEXT",
+              "ALTER TABLE statements ADD COLUMN pending_by TEXT"]
+
+
+def read_env(path: Path) -> dict:
+    """KEY=value lines of a .env file (no values are logged). Missing file: empty."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    out = {}
+    for line in lines:
+        k, sep, v = line.strip().partition("=")
+        k = k.removeprefix("export ").strip()
+        if sep and k and not k.startswith("#"):
+            out[k] = v.strip().strip('"').strip("'")
+    return out
 
 
 def now() -> str:
@@ -92,17 +139,45 @@ def host_is_global(host: str | None) -> bool | None:
 
 def make_sender(allow_private: bool):
     def send_webhook(url: str, body: bytes, headers: dict) -> bool:
+        """POST and wait for the status line and headers only, never the body. A timer shuts the socket once
+        WEBHOOK_DEADLINE has passed, so a receiver that dribbles its headers a byte at a time is cut off too."""
         # ponytail: httpx resolves the host again on connect, so DNS rebinding between check and connect is possible;
         # pin the checked IP in a custom transport if that matters
         if not allow_private and host_is_global(urlparse(url).hostname) is not True:
             log.warning("webhook to %s refused: host is not a public address", origin(url))
             return False
+        socks, over = [], threading.Event()
+
+        def cut(s):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def trace(event, info):
+            if event == "connection.connect_tcp.complete":
+                socks.append(s := info["return_value"].get_extra_info("socket"))
+                if over.is_set():
+                    cut(s)
+
+        def expire():
+            over.set()
+            for s in socks:
+                cut(s)
+
+        timer = threading.Timer(WEBHOOK_DEADLINE, expire)
+        timer.daemon = True
+        timer.start()
         try:
-            httpx.post(url, content=body, headers=headers, timeout=WEBHOOK_DEADLINE, follow_redirects=False).raise_for_status()
-            return True
-        except httpx.HTTPError as e:
-            log.warning("webhook to %s failed: %s", origin(url), type(e).__name__)
+            with httpx.Client(timeout=WEBHOOK_DEADLINE, follow_redirects=False) as c, \
+                    c.stream("POST", url, content=body, headers=headers, extensions={"trace": trace}) as r:
+                r.raise_for_status()
+            return not over.is_set()
+        except (httpx.HTTPError, OSError) as e:
+            log.warning("webhook to %s failed: %s", origin(url), "deadline" if over.is_set() else type(e).__name__)
             return False
+        finally:
+            timer.cancel()
     return send_webhook
 
 
@@ -126,6 +201,15 @@ class WebhookIn(BaseModel):
     url: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2048)]
 
 
+class NoteIn(BaseModel):
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
+
+
+class SettingsIn(BaseModel):
+    intake_paused: bool | None = None
+    two_person_mapping: bool | None = None
+
+
 # ---- request dependencies ----
 
 @contextmanager
@@ -147,10 +231,27 @@ DB = Depends(_db, scope="function")  # lock released as soon as the handler retu
 
 
 def who(request: Request) -> dict:
-    u = request.session.get("who")
+    """The signed-in user. Signs out after IDLE_SECONDS without a request, or MAX_SESSION_SECONDS after sign-in.
+    Handlers list this (or writer/admin) before DB: it may take the lock itself to audit the sign-out."""
+    s = request.session
+    u = s.get("who")
     if not u:
         raise HTTPException(401, "Not signed in.")
+    t = time.time()
+    why = "idle" if t - s.get("seen", t) > IDLE_SECONDS else "max_age" if t - s.get("t0", t) > MAX_SESSION_SECONDS else None
+    if why:
+        s.clear()
+        with tx(request.app) as con:
+            audit.log(con, u["tenant"], actor(u), "signed_out", {"reason": why})
+        raise HTTPException(401, "Signed out after 30 minutes without activity." if why == "idle"
+                            else "Signed out: sessions last 8 hours.")
+    s["seen"] = int(t)
     return u
+
+
+def sign_in(request: Request, u: dict) -> None:
+    request.session["who"] = u
+    request.session["t0"] = request.session["seen"] = int(time.time())
 
 
 def writer(u: dict = Depends(who)) -> dict:
@@ -162,6 +263,12 @@ def writer(u: dict = Depends(who)) -> dict:
 def admin(u: dict = Depends(who)) -> dict:
     if u["role"] != "admin":
         raise HTTPException(403, "Only an admin can manage webhooks.")
+    return u
+
+
+def boss(u: dict = Depends(who)) -> dict:
+    if u["role"] != "admin":
+        raise HTTPException(403, "Only an admin can do this.")
     return u
 
 
@@ -182,10 +289,23 @@ def actor(u: dict) -> str:
 def statement_view(r) -> dict:
     out = {k: r[k] for k in ("id", "administrator", "filename", "status", "positions", "exceptions",
                              "uploaded_by", "uploaded_at", "sha256")}
-    if r["status"] == "needs_mapping":
+    if r["status"] in ("needs_mapping", "awaiting_approval"):
         out |= {"headers": json.loads(r["headers_json"]), "sample_rows": json.loads(r["sample_json"]),
                 "suggestion": json.loads(r["suggestion_json"] or "null")}
+    if r["status"] == "awaiting_approval":
+        out["pending"] = json.loads(r["pending_json"]) | {"submitted_by": r["pending_by"]}
     return out
+
+
+def settings_of(con, tenant: str) -> dict:
+    r = con.execute("SELECT intake_paused, two_person_mapping FROM settings WHERE tenant = ?", (tenant,)).fetchone()
+    return {"intake_paused": bool(r and r[0]), "two_person_mapping": bool(r and r[1])}
+
+
+def audit_entries(con, tenant: str) -> list[dict]:
+    return [{"id": r["id"], "ts": r["ts"], "actor": r["actor"], "type": r["type"], "event": r["type"],
+             "payload": json.loads(r["payload_json"]), "request_id": r["request_id"], "prev_hash": r["prev_hash"],
+             "hash": r["hash"]} for r in con.execute("SELECT * FROM audit WHERE tenant = ? ORDER BY id", (tenant,))]
 
 
 def position_view(r) -> dict:
@@ -249,51 +369,80 @@ def process(con, st, mapping: dict, date_format: str, dec: str) -> tuple[int, in
     return npos, nexc
 
 
-def deliver(app, tenant: str, who_: str, statement_id: int, body: bytes, hooks: list) -> None:
-    """Runs as a background task after the response, outside the app lock. Each send has a total deadline."""
-    for wid, url, secret in hooks:
+def _send(app, tenant: str, who_: str, statement_id: int, body: bytes, wid: int, url: str, secret: str, rid) -> None:
+    """Runs on the webhook pool, never on a request thread: send, then audit the result under the lock."""
+    try:
         sig = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-        fut = _webhook_pool.submit(app.state.webhook_sender, url, body,
-                                   {"Content-Type": "application/json", "X-Hub-Signature-256": sig})
         try:
-            ok = fut.result(timeout=WEBHOOK_DEADLINE) is not False
+            ok = app.state.webhook_sender(url, body, {"Content-Type": "application/json", "X-Hub-Signature-256": sig}) is not False
         except Exception as e:
             log.warning("webhook to %s failed: %s", origin(url), type(e).__name__)
             ok = False
         with tx(app) as con:
             audit.log(con, tenant, who_, "webhook_sent" if ok else "webhook_failed",
-                      {"webhook_id": wid, "url": origin(url), "statement_id": statement_id})
+                      {"webhook_id": wid, "url": origin(url), "statement_id": statement_id}, rid)
+    finally:
+        with app.state.hooks_cv:
+            app.state.in_flight[tenant] -= 1
+            app.state.hooks_cv.notify_all()
 
 
-def processed(request: Request, tasks: BackgroundTasks, con, u: dict, st, mapping: dict, date_format: str, dec: str, how: str) -> dict:
+def deliver(app, con, tenant: str, who_: str, statement_id: int, body: bytes, rid=None) -> None:
+    """Hands each of the tenant's webhooks to the pool and returns at once. Called with the lock held (con)."""
+    for w in con.execute("SELECT * FROM webhooks WHERE tenant = ? ORDER BY id", (tenant,)).fetchall():
+        with app.state.hooks_cv:
+            busy = app.state.in_flight.get(tenant, 0)
+            if busy < MAX_IN_FLIGHT:
+                app.state.in_flight[tenant] = busy + 1
+        if busy >= MAX_IN_FLIGHT:
+            audit.log(con, tenant, who_, "webhook_skipped", {"webhook_id": w["id"], "url": origin(w["url"]),
+                      "statement_id": statement_id, "reason": f"{MAX_IN_FLIGHT} sends already in flight"}, rid)
+            continue
+        fut = _webhook_pool.submit(_send, app, tenant, who_, statement_id, body, w["id"], w["url"], w["secret"], rid)
+        app.state.futures.add(fut)
+        fut.add_done_callback(app.state.futures.discard)
+
+
+def wait_webhooks(app, timeout: float = 10) -> bool:
+    """Block until no webhook send of this app is queued or running (tests and shutdown)."""
+    with app.state.hooks_cv:
+        return app.state.hooks_cv.wait_for(lambda: not any(app.state.in_flight.values()), timeout)
+
+
+def processed(request: Request, con, u: dict, st, mapping: dict, date_format: str, dec: str, how: str) -> dict:
     npos, nexc = process(con, st, mapping, date_format, dec)
     audit.log(con, u["tenant"], actor(u), "statement_processed",
               {"statement_id": st["id"], "positions": npos, "exceptions": nexc, "mapping": how})
     body = json.dumps({"event": "statement.processed", "statement_id": st["id"], "tenant": u["tenant"],
                        "positions": npos, "exceptions": nexc}, separators=(",", ":")).encode()
-    hooks = [(w["id"], w["url"], w["secret"])
-             for w in con.execute("SELECT * FROM webhooks WHERE tenant = ? ORDER BY id", (u["tenant"],))]
-    if hooks:
-        tasks.add_task(deliver, request.app, u["tenant"], actor(u), st["id"], body, hooks)
+    if con.execute("SELECT 1 FROM webhooks WHERE tenant = ? LIMIT 1", (u["tenant"],)).fetchone():
+        if settings_of(con, u["tenant"])["intake_paused"]:  # held until intake resumes
+            con.execute("INSERT INTO held_hooks (tenant, actor, statement_id, body, request_id) VALUES (?,?,?,?,?)",
+                        (u["tenant"], actor(u), st["id"], body, audit.request_id.get()))
+            audit.log(con, u["tenant"], actor(u), "webhook_held", {"statement_id": st["id"]})
+        else:
+            deliver(request.app, con, u["tenant"], actor(u), st["id"], body, audit.request_id.get())
     return {"id": st["id"], "status": "processed", "positions": npos, "exceptions": nexc, "duplicate_file": False}
 
 
 # ---- app ----
 
 def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bool | None = None,
-               require_secret: bool = False) -> FastAPI:
+               require_secret: bool = False, env=None) -> FastAPI:
     """allow_private_webhooks (or env HUB_ALLOW_PRIVATE_WEBHOOKS=1) lets webhooks reach loopback/private hosts.
     Off by default; for local testing only. require_secret: refuse to start without HUB_SESSION_SECRET unless
-    dev login is on (the served module-level app sets it; otherwise a random per-process key is used)."""
+    dev login is on (the served module-level app sets it; otherwise a random per-process key is used).
+    env: where settings are read from (default os.environ; the served app adds the repo's .env underneath)."""
+    env = os.environ if env is None else env
     if allow_private_webhooks is None:
-        allow_private_webhooks = os.environ.get("HUB_ALLOW_PRIVATE_WEBHOOKS") == "1"
-    oidc_env = [os.environ.get(k) for k in ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET")]
+        allow_private_webhooks = env.get("HUB_ALLOW_PRIVATE_WEBHOOKS") == "1"
+    oidc_env = [env.get(k) for k in ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET")]
     if any(oidc_env) and not all(oidc_env):
         raise RuntimeError("Set all of OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET, or none.")
     if all(oidc_env) and dev_login:
         raise RuntimeError("Dev login and OIDC are both configured; turn one off.")
-    sso = OIDC(*oidc_env, os.environ.get("OIDC_TENANT_CLAIM"), os.environ.get("OIDC_REDIRECT_URI")) if all(oidc_env) else None
-    session_secret = os.environ.get("HUB_SESSION_SECRET")
+    sso = OIDC(*oidc_env, env.get("OIDC_TENANT_CLAIM"), env.get("OIDC_REDIRECT_URI")) if all(oidc_env) else None
+    session_secret = env.get("HUB_SESSION_SECRET")
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -301,24 +450,63 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         if require_secret and not dev_login and not session_secret:
             raise RuntimeError("HUB_SESSION_SECRET is required unless HUB_DEV_LOGIN=1.")
         yield
+        for f in list(_app.state.futures):  # sends that never started; running ones end by their deadline
+            f.cancel()
 
     app = FastAPI(title="Secondaries Onboarding Hub", lifespan=lifespan)
     # Secure cookie always, except with dev login (plain http on localhost) unless HUB_HTTPS_ONLY=1 asks for it.
     app.add_middleware(SessionMiddleware, secret_key=session_secret or secrets.token_hex(32), same_site="lax",
-                       https_only=not dev_login or os.environ.get("HUB_HTTPS_ONLY") == "1", max_age=8 * 3600)
+                       https_only=not dev_login or env.get("HUB_HTTPS_ONLY") == "1", max_age=MAX_SESSION_SECONDS)
+
+    @app.middleware("http")
+    async def request_id_and_headers(request: Request, call_next):
+        # Outermost middleware, added last: runs around the session middleware and every error response.
+        rid = request.headers.get("x-request-id", "")
+        rid = rid if RID_OK.fullmatch(rid) else uuid.uuid4().hex
+        request.state.rid = rid
+        token = audit.request_id.set(rid)
+        try:
+            resp = await call_next(request)
+        except Exception:
+            log.exception("unhandled error, request %s", rid)
+            resp = JSONResponse({"detail": "Something went wrong on our side.", "request_id": rid}, 500)
+        finally:
+            audit.request_id.reset(token)
+        resp.headers["X-Request-ID"] = rid
+        resp.headers["Content-Security-Policy"] = DOCS_CSP if request.url.path in ("/docs", "/redoc") else CSP
+        resp.headers.update(HEADERS)
+        return resp
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, e: StarletteHTTPException):
+        return JSONResponse({"detail": e.detail, "request_id": getattr(request.state, "rid", None)}, e.status_code,
+                            headers=getattr(e, "headers", None))
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, e: RequestValidationError):
+        return JSONResponse({"detail": jsonable(e.errors()), "request_id": getattr(request.state, "rid", None)}, 422)
+
     con = sqlite3.connect(db_path, check_same_thread=False)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    for sql in MIGRATIONS:
+        try:
+            con.execute(sql)
+        except sqlite3.OperationalError:  # column already there
+            pass
     app.state.con, app.state.lock = con, threading.Lock()
+    app.state.hooks_cv, app.state.in_flight, app.state.futures = threading.Condition(), {}, set()
     app.state.allow_private_webhooks = allow_private_webhooks
     app.state.webhook_sender = make_sender(allow_private_webhooks)
-    key = os.environ.get("LLM_API_KEY")
-    app.state.llm = functools.partial(ingest.llm_suggest, key, os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1"),
-                                      os.environ.get("LLM_MODEL", "gpt-4o-mini")) if key else None
+    key = env.get("LLM_API_KEY")
+    app.state.llm = functools.partial(ingest.llm_suggest, key, env.get("LLM_BASE_URL", "https://api.openai.com/v1"),
+                                      env.get("LLM_MODEL", "gpt-4o-mini")) if key else None
 
     @app.get("/", include_in_schema=False)
     def index():
         return FileResponse(STATIC / "index.html")
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     # ---- auth ----
     @app.get("/auth/config")
@@ -328,7 +516,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     if dev_login:
         @app.post("/auth/dev-login")
         def dev_login_route(body: DevLogin, request: Request, con=DB):
-            request.session["who"] = body.model_dump()
+            sign_in(request, body.model_dump())
             audit.log(con, body.tenant, actor(body.model_dump()), "login", {"method": "dev", "role": body.role})
             return body.model_dump()
 
@@ -344,7 +532,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             except (ValueError, KeyError, httpx.HTTPError) as e:
                 log.warning("SSO sign-in refused: %s", e)
                 raise HTTPException(401, "Sign-in failed.") from None
-            request.session["who"] = u
+            sign_in(request, u)
             with tx(request.app) as con:
                 audit.log(con, u["tenant"], actor(u), "login", {"method": "oidc", "role": u["role"]})
             return RedirectResponse("/", status_code=303)
@@ -366,7 +554,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         return {"fields": ingest.FIELDS, "required": ingest.REQUIRED}
 
     @app.post("/api/statements")
-    def upload(request: Request, tasks: BackgroundTasks, file: UploadFile | None = File(None),
+    def upload(request: Request, file: UploadFile | None = File(None),
                administrator: str | None = Form(None), u: dict = Depends(writer)):
         # Reading the file and asking the LLM happen outside the app lock; only the database steps take it.
         app_, name = request.app, ((file.filename if file else "") or "").strip()[:255]
@@ -376,6 +564,10 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
                 audit.log(con, u["tenant"], actor(u), "upload_rejected", {"filename": name, "status": code, "reason": msg})
             raise HTTPException(code, msg)
 
+        with tx(app_) as con:
+            paused = settings_of(con, u["tenant"])["intake_paused"]
+        if paused:
+            reject(423, "Intake is paused for this client. An admin can resume it in Settings.")
         if file is None:
             reject(422, "file is required.")
         if not name.lower().endswith((".csv", ".xlsx")):
@@ -388,6 +580,14 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         if not adm or len(adm) > 120:
             reject(422, "administrator is required (up to 120 characters).")
         sha = hashlib.sha256(data).hexdigest()
+        if name.lower().endswith(".xlsx"):
+            # zipfile never inflates a member past its declared size, so the declared total bounds the work
+            try:
+                unzipped = sum(i.file_size for i in zipfile.ZipFile(io.BytesIO(data)).infolist())
+            except (zipfile.BadZipFile, ValueError):
+                reject(422, "The .xlsx file is damaged (not a valid zip).")
+            if unzipped > MAX_UNZIPPED:
+                reject(413, "The .xlsx file unpacks to more than 50 MB.")
         try:
             headers, rows = ingest.read_table(data, name)
         except ValueError as e:
@@ -406,7 +606,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
                       {"statement_id": st["id"], "filename": name, "administrator": adm, "sha256": sha, "rows": len(rows)})
             saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()
             if saved and set(json.loads(saved["mapping_json"])) <= set(headers):
-                res = processed(request, tasks, con, u, st, json.loads(saved["mapping_json"]), saved["date_format"], saved["decimal"], "saved")
+                res = processed(request, con, u, st, json.loads(saved["mapping_json"]), saved["date_format"], saved["decimal"], "saved")
                 return JSONResponse(res, status_code=201)
         suggestion = None
         if app_.state.llm:
@@ -431,18 +631,80 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         return statement_view(owned(con, "statements", sid, u["tenant"]))
 
     @app.post("/api/statements/{sid}/mapping")
-    def confirm_mapping(sid: str, body: MappingIn, request: Request, tasks: BackgroundTasks, u: dict = Depends(writer), con=DB):
+    def confirm_mapping(sid: str, body: MappingIn, request: Request, u: dict = Depends(writer), con=DB):
         st = owned(con, "statements", sid, u["tenant"])
+        if st["status"] == "awaiting_approval":
+            raise HTTPException(409, "A changed mapping for this statement is waiting for a second person.")
         if st["status"] != "needs_mapping":
             raise HTTPException(409, "This statement is already processed.")
         if problem := mapping_problem(body.mapping, json.loads(st["headers_json"]), body.date_format):
             raise HTTPException(422, problem)
         mapping = {h: t for h, t in body.mapping.items() if t}
+        new = {"mapping": mapping, "date_format": body.date_format, "decimal": body.decimal}
+        saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?",
+                            (u["tenant"], st["administrator"].casefold())).fetchone()
+        if saved and settings_of(con, u["tenant"])["two_person_mapping"] and new != {
+                "mapping": json.loads(saved["mapping_json"]), "date_format": saved["date_format"], "decimal": saved["decimal"]}:
+            con.execute("UPDATE statements SET status = 'awaiting_approval', pending_json = ?, pending_by = ? WHERE id = ?",
+                        (json.dumps(new), u["user"], st["id"]))
+            audit.log(con, u["tenant"], actor(u), "mapping_submitted",
+                      {"statement_id": st["id"], "administrator": st["administrator"], "submitted_by": u["user"]} | new)
+            return {"id": st["id"], "status": "awaiting_approval", "positions": 0, "exceptions": 0, "duplicate_file": False}
         con.execute("INSERT OR REPLACE INTO mappings VALUES (?,?,?,?,?,?,?)", (u["tenant"], st["administrator"].casefold(),
                     json.dumps(mapping), body.date_format, body.decimal, u["user"], now()))
         audit.log(con, u["tenant"], actor(u), "mapping_confirmed", {"statement_id": st["id"], "administrator": st["administrator"],
                   "mapping": mapping, "date_format": body.date_format, "decimal": body.decimal})
-        return processed(request, tasks, con, u, st, mapping, body.date_format, body.decimal, "confirmed")
+        return processed(request, con, u, st, mapping, body.date_format, body.decimal, "confirmed")
+
+    def waiting(con, sid: str, u: dict):
+        st = owned(con, "statements", sid, u["tenant"])
+        if st["status"] != "awaiting_approval":
+            raise HTTPException(409, "This statement is not waiting for approval.")
+        if st["pending_by"] == u["user"]:
+            raise HTTPException(403, "A second person has to decide on a mapping you changed.")
+        return st, json.loads(st["pending_json"])
+
+    @app.post("/api/statements/{sid}/approve")
+    def approve_mapping(sid: str, body: NoteIn, request: Request, u: dict = Depends(writer), con=DB):
+        st, p = waiting(con, sid, u)
+        con.execute("INSERT OR REPLACE INTO mappings VALUES (?,?,?,?,?,?,?)", (u["tenant"], st["administrator"].casefold(),
+                    json.dumps(p["mapping"]), p["date_format"], p["decimal"], st["pending_by"], now()))
+        con.execute("UPDATE statements SET pending_json = NULL, pending_by = NULL WHERE id = ?", (st["id"],))
+        audit.log(con, u["tenant"], actor(u), "mapping_approved", {"statement_id": st["id"], "administrator": st["administrator"],
+                  "submitted_by": st["pending_by"], "approved_by": u["user"], "note": body.note} | p)
+        return processed(request, con, u, st, p["mapping"], p["date_format"], p["decimal"], "approved")
+
+    @app.post("/api/statements/{sid}/reject")
+    def reject_mapping(sid: str, body: ResolveIn, u: dict = Depends(writer), con=DB):
+        st, p = waiting(con, sid, u)
+        con.execute("UPDATE statements SET status = 'needs_mapping', pending_json = NULL, pending_by = NULL WHERE id = ?",
+                    (st["id"],))
+        audit.log(con, u["tenant"], actor(u), "mapping_rejected", {"statement_id": st["id"], "administrator": st["administrator"],
+                  "submitted_by": st["pending_by"], "rejected_by": u["user"], "note": body.note})
+        return statement_view(con.execute("SELECT * FROM statements WHERE id = ?", (st["id"],)).fetchone())
+
+    # ---- settings ----
+    @app.get("/api/settings")
+    def get_settings(u: dict = Depends(who), con=DB):
+        return settings_of(con, u["tenant"])
+
+    @app.put("/api/settings")
+    def put_settings(body: SettingsIn, request: Request, u: dict = Depends(boss), con=DB):
+        old = settings_of(con, u["tenant"])
+        new = old | {k: v for k, v in body.model_dump().items() if v is not None}
+        con.execute("INSERT OR REPLACE INTO settings (tenant, intake_paused, two_person_mapping) VALUES (?,?,?)",
+                    (u["tenant"], int(new["intake_paused"]), int(new["two_person_mapping"])))
+        if new["intake_paused"] != old["intake_paused"]:
+            audit.log(con, u["tenant"], actor(u), "intake_paused" if new["intake_paused"] else "intake_resumed", {})
+        if new["two_person_mapping"] != old["two_person_mapping"]:
+            audit.log(con, u["tenant"], actor(u), "two_person_mapping_on" if new["two_person_mapping"] else "two_person_mapping_off", {})
+        con.commit()
+        if old["intake_paused"] and not new["intake_paused"]:  # send what was held while paused
+            for h in con.execute("SELECT * FROM held_hooks WHERE tenant = ? ORDER BY id", (u["tenant"],)).fetchall():
+                con.execute("DELETE FROM held_hooks WHERE id = ?", (h["id"],))
+                deliver(request.app, con, u["tenant"], h["actor"], h["statement_id"], h["body"], h["request_id"])
+            con.commit()
+        return new
 
     # ---- read API ----
     @app.get("/api/positions")
@@ -511,9 +773,47 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     # ---- audit ----
     @app.get("/api/audit")
     def audit_list(u: dict = Depends(who), con=DB):
-        return [{"id": r["id"], "ts": r["ts"], "actor": r["actor"], "type": r["type"], "event": r["type"],
-                 "payload": json.loads(r["payload_json"]), "prev_hash": r["prev_hash"], "hash": r["hash"]}
-                for r in con.execute("SELECT * FROM audit WHERE tenant = ? ORDER BY id", (u["tenant"],))]
+        return audit_entries(con, u["tenant"])
+
+    @app.get("/api/audit/export")
+    def audit_export(u: dict = Depends(boss), con=DB):
+        audit.log(con, u["tenant"], actor(u), "audit_exported", {})
+        files = {"audit.jsonl": "".join(json.dumps(e, sort_keys=True) + "\n" for e in audit_entries(con, u["tenant"])),
+                 "verify.json": json.dumps(audit.verify(con), indent=1) + "\n"}
+        files["manifest.txt"] = "".join(f"{hashlib.sha256(v.encode()).hexdigest()}  {k}\n" for k, v in files.items())
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for k, v in files.items():
+                z.writestr(k, v)
+        name = f"audit-{datetime.now(UTC):%Y%m%d-%H%M%S}.zip"
+        return Response(buf.getvalue(), media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @app.get("/api/monitoring")
+    def monitoring(u: dict = Depends(who), con=DB):
+        t = u["tenant"]
+        ts = lambda s: datetime.fromisoformat(s).timestamp()
+        uploaded, took, how = {}, [], Counter()
+        for r in con.execute("SELECT ts, type, payload_json FROM audit WHERE tenant = ? AND type IN "
+                             "('upload', 'statement_processed') ORDER BY id", (t,)):
+            p = json.loads(r["payload_json"])
+            if r["type"] == "upload":
+                uploaded[p["statement_id"]] = ts(r["ts"])
+            else:
+                how[p["mapping"]] += 1
+                if p["statement_id"] in uploaded:
+                    took.append(ts(r["ts"]) - uploaded[p["statement_id"]])
+        rules = Counter(c for r in con.execute("SELECT problems_json FROM exceptions WHERE tenant = ?", (t,))
+                        for c in {code for code, _ in json.loads(r[0])})
+        done = sum(how.values())
+        return {"processed": done, "straight_through": how["saved"],
+                "straight_through_rate": round(how["saved"] / done, 4) if done else None,
+                "median_seconds": statistics.median(took) if took else None,
+                "exceptions_by_administrator": [dict(r) for r in con.execute(
+                    "SELECT s.administrator, count(*) AS total, sum(e.status = 'open') AS open FROM exceptions e "
+                    "JOIN statements s ON s.id = e.statement_id WHERE e.tenant = ? GROUP BY s.administrator "
+                    "ORDER BY total DESC, s.administrator", (t,))],
+                "rules": [{"rule": c, "rows": n} for c, n in sorted(rules.items(), key=lambda x: (-x[1], x[0]))]}
 
     @app.get("/api/audit/verify")
     def audit_verify(u: dict = Depends(who), con=DB):
@@ -525,4 +825,11 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     return app
 
 
-app = create_app(os.environ.get("HUB_DB", "hub.db"), dev_login=os.environ.get("HUB_DEV_LOGIN") == "1", require_secret=True)
+def jsonable(errors: list) -> list:
+    return json.loads(json.dumps(errors, default=str))
+
+
+# The served app reads the repo's .env under the real environment (a variable already set always wins).
+# Apps made by create_app() in tests see os.environ only, so a key in .env never reaches a test run.
+_env = read_env(ROOT / ".env") | dict(os.environ)
+app = create_app(_env.get("HUB_DB", "hub.db"), dev_login=_env.get("HUB_DEV_LOGIN") == "1", require_secret=True, env=_env)

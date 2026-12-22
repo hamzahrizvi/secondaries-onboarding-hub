@@ -10,7 +10,14 @@ Fund administrators send capital account statements in their own layouts. The hu
 4. checks every row with coded rules (roll-forward, unfunded, quarter-end, currency, duplicates, negatives, parse),
 5. keeps failed rows in an exceptions queue with the reason until someone resolves them with a note,
 6. serves clean positions over a REST API and a signed webhook, per client tenant, behind login with roles,
-7. writes every upload, mapping decision and resolution to a hash-chained audit log.
+7. writes every upload, mapping decision and resolution to a hash-chained audit log, with the request id,
+   and lets an admin export it as a zip with a manifest,
+8. lets an admin pause intake for a client, or require a second person for any mapping change.
+
+The UI follows the Agent Payments Desk: sidebar grouped into Work, View and Advanced (a floating bottom bar on a
+phone), Ctrl K quick actions, an About sheet with a short tour, hold-to-confirm for "Confirm and load", and every
+page fits the window with no page scroll (lists scroll in their card). Screens at 646 x 742, 1536 x 864 and
+390 x 844 are in `docs/screens/`.
 
 ## Run
 
@@ -37,6 +44,9 @@ Environment:
 | `OIDC_REDIRECT_URI` | callback URL if the app sits behind a proxy |
 | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | optional LLM mapping suggestions (OpenAI-compatible) |
 
+Any of these can go in a `.env` file in the repo root (gitignored, `KEY=value` lines). The served app reads it at
+start; a variable already set in the environment wins, and no value is ever logged.
+
 ## Load the samples
 
 `samples/` holds three files from invented administrators:
@@ -48,7 +58,8 @@ Environment:
 | `saltmarsh_administration_2026Q1.xlsx` | Saltmarsh Administration | Excel dates and numbers, GBP | one row repeated (R5) |
 | `larchwick_fund_services_2026Q3.csv` | Larchwick Fund Services | same layout as Q2 | nothing: loads with the saved mapping |
 
-In the UI: Upload tab, type the administrator name, pick the file, Upload, then Confirm on the Mapping tab.
+In the UI: Upload, type the administrator name, pick the file, Check and load, then hold Confirm and load on
+the Mapping page (about a second; holding Space works too).
 Upload the same administrator's next file and it loads straight away.
 
 From a script:
@@ -73,18 +84,25 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `GET /api/schema` | any | target fields |
 | `POST /api/statements` | admin, analyst | upload (multipart `file`, `administrator`) |
 | `GET /api/statements`, `GET /api/statements/{id}` | any | files, newest first |
-| `POST /api/statements/{id}/mapping` | admin, analyst | confirm mapping, save it, process |
+| `POST /api/statements/{id}/mapping` | admin, analyst | confirm mapping, save it, process (or `awaiting_approval` if two-person is on and it changed) |
+| `POST /api/statements/{id}/approve`, `/reject` | admin, analyst, not the one who changed it | `{"note"}` (needed to reject) |
+| `GET /api/settings`, `PUT /api/settings` | any to read, admin to change | `{"intake_paused", "two_person_mapping"}` |
 | `GET /api/positions?fund=` | any | clean rows |
 | `GET /api/portfolio` | any | latest row per fund and LP |
 | `GET /api/exceptions?status=open\|resolved` | any | failed rows |
 | `POST /api/exceptions/{id}/resolve` | admin, analyst | close with a note |
 | `POST/GET /api/webhooks`, `DELETE /api/webhooks/{id}` | admin | `statement.processed` events, `X-Hub-Signature-256` HMAC; public hosts only, 5 per client |
 | `GET /api/audit`, `GET /api/audit/verify` | any | own entries, whole-chain check |
+| `GET /api/audit/export` | admin | zip: `audit.jsonl`, `verify.json`, `manifest.txt` (sha256 of each) |
+| `GET /api/monitoring` | any | straight-through rate, median time to load, exceptions per administrator, rules fired |
+
+Every response carries `X-Request-ID`; errors are `{"detail", "request_id"}`. Uploads answer 423 while intake is
+paused, and an .xlsx that unpacks to more than 50 MB answers 413.
 
 Another client's object always answers 404.
 
-Tab links work: `http://localhost:8020/#exceptions` opens Exceptions (after sign-in if needed), and back and
-forward move between tabs.
+Page links work: `http://localhost:8020/#exceptions` opens Exceptions (after sign-in if needed), and back and
+forward move between pages.
 
 ## SSO
 

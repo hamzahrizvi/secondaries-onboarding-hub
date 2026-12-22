@@ -39,6 +39,14 @@ FILES = [  # (file, administrator); the last one reuses the first administrator'
 ]
 
 
+def hold(pg, selector, ms=1300):
+    """Press and hold a hold-to-confirm button until its fill runs out."""
+    pg.hover(selector)
+    pg.mouse.down()
+    pg.wait_for_timeout(ms)
+    pg.mouse.up()
+
+
 def use_system_ffmpeg(work: Path) -> None:
     """Playwright records video with its own ffmpeg build (normally `playwright install ffmpeg`, a download).
     If that is missing, hand it the ffmpeg on PATH through a private PLAYWRIGHT_BROWSERS_PATH: a hard link in the
@@ -120,14 +128,14 @@ def main() -> None:
                         pause(4)
                         pg.locator("#mapRows").evaluate("el => el.closest('.scroll').scrollTo({top: 400, behavior: 'smooth'})")
                         pause(3)
-                        pg.click("#mapGo")
-                        pg.wait_for_selector("#mapMsg.ok")
+                        hold(pg, "#mapGo")  # Confirm and load is hold-to-confirm
+                        pg.locator(".toast.ok", has_text="Saved and loaded").last.wait_for()
                         pause(3.5)
                         pg.click('nav .tab[data-t="upload"]')
                         pg.wait_for_selector("section#t-upload.on")
                         pause(1.5)
                     else:  # same administrator as before: loads straight away
-                        pg.wait_for_selector("#upMsg.ok")
+                        pg.locator(".toast.ok", has_text="saved mapping").last.wait_for()
                         pause(5)
 
                 for tab, wait in (("portfolio", 6), ("exceptions", 4)):
@@ -137,9 +145,9 @@ def main() -> None:
                 pg.locator("#exRows input").first.fill("Administrator confirmed the NAV; corrected file to follow")
                 pause(2)
                 pg.locator("#exRows button").first.click()
-                pg.wait_for_selector("#exMsg.ok")
+                pg.locator(".toast.ok", has_text="Resolved").last.wait_for()
                 pause(3)
-                pg.select_option("#exStatus", "resolved")
+                pg.click('#exStatus [data-s="resolved"]')
                 pause(3.5)
 
                 pg.click('nav .tab[data-t="audit"]')

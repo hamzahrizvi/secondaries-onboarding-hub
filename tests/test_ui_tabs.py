@@ -22,6 +22,8 @@ def page(tmp_path):
             pg = ctx.pages[0] if ctx.pages else ctx.new_page()
             pg.errors = []
             pg.on("pageerror", lambda e: pg.errors.append(str(e)))
+            # a CSP violation or script error shows up as a console error; the 401 is /auth/me before sign-in
+            pg.on("console", lambda m: pg.errors.append(m.text) if m.type == "error" and "401" not in m.text else None)
             pg.base = base
             yield pg
         finally:
@@ -69,7 +71,7 @@ def test_tab_links_history_and_fallback(page):
     pg.goto(pg.base + "/#portfolio")  # first load of a deep link while signed in
     on(pg, "portfolio")
 
-    for tab in ("upload", "mapping", "portfolio", "exceptions", "audit"):  # no page scroll at 646 x 742
+    for tab in ("upload", "mapping", "exceptions", "portfolio", "monitoring", "audit", "settings"):  # no page scroll at 646 x 742
         pg.click(f'nav .tab[data-t="{tab}"]')
         on(pg, tab)
         assert pg.evaluate("document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth"), tab
@@ -88,4 +90,33 @@ def test_hash_change_while_signed_out_lands_after_sign_in(page):
     assert pg.is_hidden("#app")  # still the login, not the tab
     sign_in(pg, role="read_only")
     on(pg, "audit")
+    assert pg.errors == []
+
+
+def test_hold_to_confirm_and_switch(page):
+    """Confirm and load acts only when held (mouse or Space); a settings switch flips at once."""
+    import pathlib
+    pg = page
+    pg.goto(pg.base + "/")
+    sign_in(pg, role="admin")
+    pg.fill("#upForm [name=administrator]", "Larchwick Fund Services")
+    sample = pathlib.Path(__file__).resolve().parent.parent / "samples" / "larchwick_fund_services_2026Q2.csv"
+    pg.set_input_files("#upForm [name=file]", str(sample))
+    pg.click("#upForm button")
+    pg.wait_for_selector("section#t-mapping.on #mapRows select")
+    pg.click("#mapGo")  # a plain click does nothing
+    pg.wait_for_timeout(600)
+    assert pg.locator(".toast.ok").count() == 0
+    pg.focus("#mapGo")
+    pg.keyboard.down(" ")
+    pg.wait_for_timeout(1300)
+    pg.keyboard.up(" ")
+    pg.locator(".toast.ok", has_text="Saved and loaded").wait_for()
+    pg.click('nav .tab[data-t="settings"]')
+    on(pg, "settings")
+    pg.wait_for_selector('#swTwo[aria-checked="false"]:not([disabled])')
+    pg.click("#swTwo")
+    assert pg.get_attribute("#swTwo", "aria-checked") == "true"  # before the server has answered
+    pg.locator(".toast.ok", has_text="Two people").wait_for()
+    assert pg.is_visible('nav .tab[data-t="approvals"]')
     assert pg.errors == []

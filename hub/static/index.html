@@ -4,299 +4,179 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Onboarding Hub</title>
-<style>
-:root{--bg:#0a1324;--card:#101c34;--line:#1f2e4f;--text:#dbe4f3;--mute:#8899b8;--acc:#5b9cff;--ok:#3ecf8e;--bad:#ff6b6b;--warn:#f5b94a}
-*{box-sizing:border-box}
-[hidden]{display:none!important}
-html,body{height:100%;margin:0;overflow:hidden}
-body{background:var(--bg);color:var(--text);font:13px/1.4 Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
-svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;flex:none}
-button,input,select{font:inherit;color:var(--text);background:#0c1730;border:1px solid var(--line);border-radius:6px;padding:5px 8px;min-width:0}
-button{cursor:pointer;background:#16284d;border-color:#2a4374}
-button:hover{border-color:var(--acc)} button:disabled{opacity:.45;cursor:not-allowed}
-button.pri{background:var(--acc);border-color:var(--acc);color:#06101f;font-weight:600}
-input:focus,select:focus,button:focus-visible{outline:1px solid var(--acc)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
-.center{height:100%;display:grid;place-items:center}
-#app{display:grid;grid-template-columns:122px 1fr;height:100%}
-nav{border-right:1px solid var(--line);padding:12px 8px;display:flex;flex-direction:column;gap:4px}
-.brand{display:flex;gap:6px;align-items:center;font-weight:600;padding:2px 6px 12px}
-nav .tab{display:flex;gap:8px;align-items:center;background:none;border:1px solid transparent;text-align:left;color:var(--mute);padding:7px 8px}
-nav .tab.on{color:var(--text);background:#13244a;border-color:var(--line)}
-nav .who{margin-top:auto;font-size:11px;color:var(--mute);padding:6px;word-break:break-word}
-main{padding:12px;min-height:0;min-width:0;display:flex}
-section{display:none;flex:1;min-height:0;min-width:0;flex-direction:column;gap:10px}
-section.on{display:flex}
-.fill{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;gap:8px}
-h2{font-size:14px;margin:0;display:flex;gap:8px;align-items:center;cursor:help}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.grow{flex:1}
-.scroll{flex:1;min-height:0;overflow:auto;border:1px solid var(--line);border-radius:8px}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th,td{padding:5px 7px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
-th{position:sticky;top:0;background:#0d1932;color:var(--mute);font-weight:500}
-.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
-tr.click{cursor:pointer} tr.click:hover td{background:#13244a}
-.mute{color:var(--mute)} .msg{min-height:18px;font-size:12px}
-.msg.ok{color:var(--ok)} .msg.bad{color:var(--bad)}
-.pill{display:inline-block;padding:1px 7px;border-radius:9px;font-size:11px;border:1px solid;margin:1px 2px 1px 0;cursor:help;white-space:nowrap}
-.pill.bad{color:var(--bad);border-color:#5c2b36} .pill.ok{color:var(--ok);border-color:#1f5640} .pill.warn{color:var(--warn);border-color:#5d4a22}
-.trunc{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-label{font-size:11px;color:var(--mute);display:flex;flex-direction:column;gap:3px}
-</style>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
 </head>
 <body>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true">
-  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 15V4m0 0L8 8m4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
-  <symbol id="i-map" viewBox="0 0 24 24"><path d="M4 7h11m0 0-3-3m3 3-3 3M20 17H9m0 0 3-3m-3 3 3 3"/></symbol>
-  <symbol id="i-pf" viewBox="0 0 24 24"><path d="M3 20h18M6 20v-8m6 8V5m6 15v-6"/></symbol>
-  <symbol id="i-ex" viewBox="0 0 24 24"><path d="M12 4 21 20H3zM12 10v4m0 3v.01"/></symbol>
-  <symbol id="i-au" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6zm-3 9 2 2 4-4"/></symbol>
-  <symbol id="i-out" viewBox="0 0 24 24"><path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/></symbol>
-  <symbol id="i-hub" viewBox="0 0 24 24"><path d="M12 3v6m0 6v6M3 12h6m6 0h6"/><circle cx="12" cy="12" r="3"/></symbol>
-</svg>
+<canvas id="net" aria-hidden="true"></canvas>
 
-<div id="login" class="center" hidden>
-  <div class="card" style="width:300px;display:flex;flex-direction:column;gap:10px">
-    <h2><svg class="i"><use href="#i-hub"/></svg>Onboarding Hub</h2>
-    <form id="devForm" hidden style="display:flex;flex-direction:column;gap:8px">
-      <label title="Your name, as it will appear in the audit log">User<input name="user" required maxlength="120"></label>
-      <label title="The client you work for. You only see this client's data.">Client<input name="tenant" required maxlength="120"></label>
-      <label title="admin: everything. analyst: upload, map, resolve. read_only: view only.">Role
-        <select name="role"><option>admin</option><option selected>analyst</option><option>read_only</option></select></label>
-      <button class="pri">Sign in</button>
+<div id="login" class="login" hidden>
+  <div class="glass">
+    <div class="brand"><i></i>Onboarding Hub</div>
+    <h1>Sign in</h1>
+    <p class="sub">Statements from every administrator, in one schema.</p>
+    <form id="devForm" hidden>
+      <label class="label" for="liUser">Name</label><input class="field" id="liUser" name="user" required maxlength="120" autocomplete="username">
+      <label class="label" for="liTenant">Client</label><input class="field" id="liTenant" name="tenant" required maxlength="120">
+      <label class="label" for="liRole">Role</label>
+      <select class="field" id="liRole" name="role"><option value="analyst">Analyst</option><option value="admin">Admin</option><option value="read_only">View only</option></select>
+      <button class="btn white full" type="submit">Sign in</button>
     </form>
-    <button id="ssoBtn" class="pri" type="button" hidden onclick="location.href='/auth/login'" title="Sign in with your company account">Sign in with SSO</button>
-    <div id="loginMsg" class="msg bad"></div>
+    <a id="ssoBtn" class="btn white full" href="/auth/login" hidden>Sign in with SSO</a>
+    <p id="loginMsg" class="msg"></p>
   </div>
 </div>
 
 <div id="app" hidden>
-  <nav>
-    <div class="brand"><svg class="i"><use href="#i-hub"/></svg>Hub</div>
-    <button class="tab" data-t="upload" title="Upload an administrator's statement file (.csv or .xlsx)"><svg class="i"><use href="#i-up"/></svg>Upload</button>
-    <button class="tab" data-t="mapping" title="Match a new file's columns to the standard fields, once per administrator"><svg class="i"><use href="#i-map"/></svg>Mapping</button>
-    <button class="tab" data-t="portfolio" title="Latest clean position per fund and LP"><svg class="i"><use href="#i-pf"/></svg>Portfolio</button>
-    <button class="tab" data-t="exceptions" title="Rows that failed a check, with the reason"><svg class="i"><use href="#i-ex"/></svg>Exceptions</button>
-    <button class="tab" data-t="audit" title="Every upload, mapping and resolution, hash-chained"><svg class="i"><use href="#i-au"/></svg>Audit</button>
-    <div class="who" id="who"></div>
-    <button class="tab" id="logout" title="Sign out"><svg class="i"><use href="#i-out"/></svg>Sign out</button>
-  </nav>
-  <main>
+  <header class="top">
+    <button class="avatar m-only" id="meBtn" aria-label="Profile and more"></button>
+    <button class="round kbd-hint d-only" id="cmdBtn" data-tip="Quick actions" aria-label="Quick actions"><i data-ic="search"></i><kbd>Ctrl K</kbd></button>
+    <button class="round" id="refresh" data-tip="Refresh" aria-label="Refresh"><i data-ic="refresh"></i></button>
+    <button class="round" id="aboutBtn" data-tip="About and tour" aria-label="About"><i data-ic="info"></i></button>
+  </header>
+
+  <aside class="side">
+    <div class="brand-row d-only"><a class="brand" href="#upload"><i></i>Onboarding Hub</a></div>
+    <nav class="nav" aria-label="Sections">
+      <i class="glide"></i>
+      <div class="nav-label">Work</div>
+      <a class="tab" data-t="upload" href="#upload" data-tip="Add a statement file"><i data-ic="upload"></i>Upload</a>
+      <a class="tab" data-t="mapping" href="#mapping" data-tip="Match a new layout's columns"><i data-ic="tune"></i>Mapping<span class="count" id="mapCount" hidden></span></a>
+      <a class="tab" data-t="exceptions" href="#exceptions" data-tip="Rows that broke a rule"><i data-ic="warning"></i>Exceptions<span class="count" id="exCount" hidden></span></a>
+      <a class="tab m-hide" data-t="approvals" href="#approvals" data-tip="Mapping changes waiting for a second person" hidden><i data-ic="people"></i>Approvals<span class="count" id="apCount" hidden></span></a>
+      <div class="nav-label">View</div>
+      <a class="tab" data-t="portfolio" href="#portfolio" data-tip="Latest position per fund and LP"><i data-ic="insights"></i>Portfolio</a>
+      <a class="tab m-hide" data-t="monitoring" href="#monitoring" data-tip="How intake is going"><i data-ic="pulse"></i>Monitoring</a>
+      <div class="nav-label">Advanced</div>
+      <a class="tab m-hide" data-t="audit" href="#audit" data-tip="Every action, hash-chained"><i data-ic="shield"></i>Audit</a>
+      <a class="tab m-hide" data-t="webhooks" href="#webhooks" data-tip="Where results are sent" hidden><i data-ic="link"></i>Webhooks</a>
+      <a class="tab m-hide" data-t="settings" href="#settings" data-tip="Intake and approval rules"><i data-ic="gear"></i>Settings</a>
+      <button class="more" id="moreBtn" type="button"><i data-ic="menu"></i>More</button>
+    </nav>
+    <div class="me">
+      <span class="avatar" id="meAvatar"></span>
+      <span class="mid"><b id="meName"></b><small id="meSub"></small></span>
+      <button class="round small" id="logout" data-tip="Sign out" aria-label="Sign out"><i data-ic="logout"></i></button>
+    </div>
+  </aside>
+
+  <main><div class="pane">
     <section id="t-upload">
-      <form id="upForm" class="card" style="display:flex;flex-direction:column;gap:8px">
-        <h2 title="Columns are matched to the standard fields. A known administrator's file loads straight away.">Upload file</h2>
-        <div class="row">
-          <input name="administrator" list="admins" placeholder="Administrator" required class="grow" title="Who produced the file. The mapping is saved under this name.">
+      <div class="head"><div class="title"><h1>Upload</h1><p class="sub">A known administrator's file loads straight away. A new layout goes to Mapping.</p></div></div>
+      <div class="body two">
+        <form id="upForm" class="glass up-form">
+          <label class="label" for="upAdmin">Administrator</label>
+          <input class="field" id="upAdmin" name="administrator" list="admins" required maxlength="120" placeholder="Who sent it" autocomplete="off">
           <datalist id="admins"></datalist>
-          <input type="file" name="file" accept=".csv,.xlsx" required class="grow" title=".csv or .xlsx, up to 5 MB">
-          <button class="pri needs-write">Upload</button>
+          <label class="label">File</label>
+          <label class="drop" id="drop" data-tip=".csv or .xlsx, up to 5 MB"><i data-ic="upload"></i><b id="dropName">Choose or drop a file</b><small>.csv or .xlsx</small>
+            <input type="file" name="file" accept=".csv,.xlsx" required></label>
+          <button class="btn white full needs-write" type="submit"><i data-ic="check"></i>Check and load</button>
+          <p id="upMsg" class="msg"></p>
+        </form>
+        <div class="glass fill">
+          <div class="thead"><span class="mid">Recent files</span><span class="hide-phone">Loaded</span></div>
+          <div class="scroll" id="stRows"></div>
         </div>
-        <div id="upMsg" class="msg"></div>
-      </form>
-      <div class="card fill">
-        <h2 title="Newest first. Click a file that needs mapping to map it.">Recent files</h2>
-        <div class="scroll"><table><thead><tr><th>File</th><th>Administrator</th><th>Status</th><th class="n" title="Clean rows loaded">Pos</th><th class="n" title="Rows sent to exceptions">Exc</th></tr></thead><tbody id="stRows"></tbody></table></div>
       </div>
     </section>
 
     <section id="t-mapping">
-      <div class="card fill">
-        <div class="row"><h2 class="grow" title="One row per column in the file. Pick the standard field it holds, or leave it unused.">Map columns</h2>
-          <select id="mapPick" title="Files waiting for a mapping"></select></div>
-        <div class="mute" id="mapInfo"></div>
-        <div class="scroll"><table><thead><tr><th>Column</th><th>Sample values</th><th>Field</th></tr></thead><tbody id="mapRows"></tbody></table></div>
-        <div class="row">
-          <label title="How dates are written, as a Python strptime format">Date format<input id="mapDate" list="fmts" style="width:120px"></label>
-          <datalist id="fmts"><option>%Y-%m-%d</option><option>%d/%m/%Y</option><option>%m/%d/%Y</option><option>%d.%m.%Y</option><option>%d-%b-%Y</option></datalist>
-          <label title="Decimal mark used in amounts">Decimal<select id="mapDec"><option value=".">1,234.56</option><option value=",">1.234,56</option></select></label>
-          <span class="grow"></span>
-          <button class="pri needs-write" id="mapGo" title="Save this mapping for the administrator and load the file">Confirm</button>
+      <div class="head"><div class="title"><h1>Mapping</h1><p class="sub" id="mapInfo">Match each column once; the next file from this administrator loads on its own.</p></div></div>
+      <div class="body">
+        <div class="glass fill">
+          <div class="map-bar">
+            <select class="field small grow" id="mapPick" aria-label="File to map"></select>
+            <span id="mapBy"></span>
+            <select class="field small" id="mapDate" aria-label="Date format" data-tip="How dates are written in this file"></select>
+            <select class="field small" id="mapDec" aria-label="Decimal mark" data-tip="The decimal mark in this file"><option value=".">1,234.56</option><option value=",">1.234,56</option></select>
+          </div>
+          <div class="thead hide-phone"><span class="mid">Column and sample</span><span class="mid">Goes to</span></div>
+          <div class="scroll" id="mapRows"></div>
+          <div class="map-foot">
+            <p class="msg" id="mapMsg"></p>
+            <button class="btn white hold needs-write" id="mapGo" type="button" data-tip="Hold to save this mapping and load the file"><i></i><span><i data-ic="check"></i>Confirm and load</span></button>
+          </div>
         </div>
-        <div id="mapMsg" class="msg"></div>
-      </div>
-    </section>
-
-    <section id="t-portfolio">
-      <div class="card fill">
-        <div class="row"><h2 class="grow" title="Latest statement per fund and LP. Only rows that passed every check.">Portfolio</h2><span class="mute" id="pfSum"></span></div>
-        <div class="scroll"><table><thead><tr><th>Fund</th><th>LP</th><th>Ccy</th><th class="n">Commitment</th><th class="n">NAV</th><th class="n">Unfunded</th><th>As of</th></tr></thead><tbody id="pfRows"></tbody></table></div>
       </div>
     </section>
 
     <section id="t-exceptions">
-      <div class="card fill">
-        <div class="row"><h2 class="grow" title="Rows that broke a rule. Hover a code for the reason.">Exceptions</h2>
-          <select id="exStatus" title="Show open or resolved"><option value="open">Open</option><option value="resolved">Resolved</option></select></div>
-        <div class="scroll"><table><thead><tr><th title="File number / row in the file">Row</th><th>Fund / LP</th><th>Rules</th><th>Resolve</th></tr></thead><tbody id="exRows"></tbody></table></div>
-        <div id="exMsg" class="msg"></div>
+      <div class="head"><div class="title"><h1>Exceptions</h1><p class="sub">Rows that broke a rule. Hover a code for why.</p></div>
+        <div class="chips" id="exStatus"><i class="glide"></i><button class="chip on" data-s="open">Open</button><button class="chip" data-s="resolved">Resolved</button></div></div>
+      <div class="body"><div class="glass fill"><div class="scroll" id="exRows"></div></div></div>
+    </section>
+
+    <section id="t-approvals">
+      <div class="head"><div class="title"><h1>Approvals</h1><p class="sub">A changed mapping loads only after a second person agrees.</p></div></div>
+      <div class="body inbox">
+        <div class="glass fill"><div class="scroll" id="apList"></div></div>
+        <div class="glass detail" id="apDetail"></div>
+      </div>
+    </section>
+
+    <section id="t-portfolio">
+      <div class="head"><div class="title"><h1>Portfolio</h1><p class="sub" id="pfSum">Latest statement per fund and LP. Only rows that passed every check.</p></div></div>
+      <div class="body rows-a1">
+        <div class="glass figs" id="pfFigs"></div>
+        <div class="glass fill">
+          <div class="thead"><span class="mid">Fund and LP</span><span class="c">As of</span><span class="amt">NAV</span></div>
+          <div class="scroll" id="pfRows"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="t-monitoring">
+      <div class="head"><div class="title"><h1>Monitoring</h1><p class="sub">From the audit log and the exceptions queue.</p></div></div>
+      <div class="body rows-a1">
+        <div class="tiles" id="moTiles"></div>
+        <div class="grid2">
+          <div class="glass fill"><h2>By administrator</h2><div class="scroll" id="moAdmins"></div></div>
+          <div class="glass fill"><h2>Rules that fired</h2><div class="scroll" id="moRules"></div></div>
+        </div>
       </div>
     </section>
 
     <section id="t-audit">
-      <div class="card fill">
-        <div class="row"><h2 class="grow" title="Each entry carries the hash of the one before, so an edit breaks the chain">Audit log</h2><span id="auChain"></span></div>
-        <div class="scroll"><table><thead><tr><th>Time</th><th>Who</th><th>Event</th><th>Detail</th></tr></thead><tbody id="auRows"></tbody></table></div>
+      <div class="head"><div class="title"><h1>Audit</h1><p class="sub">Each entry carries the hash of the one before, so an edit shows.</p></div>
+        <a class="btn glassy small fold" id="auExport" href="/api/audit/export" download data-tip="Download the log, a chain check and a manifest as a zip" hidden><i data-ic="export"></i><span>Export</span></a></div>
+      <div class="body"><div class="glass fill"><h2><span id="auChain"></span><span class="right dim" id="auCount"></span></h2><div class="scroll" id="auRows"></div></div></div>
+    </section>
+
+    <section id="t-webhooks">
+      <div class="head"><div class="title"><h1>Webhooks</h1><p class="sub">Each loaded file is posted to these, signed with the hook's secret.</p></div></div>
+      <div class="body rows-a1">
+        <form class="glass hook-add" id="hookForm"><input class="field" name="url" placeholder="https://your-system.example/hooks/hub" required maxlength="2048" aria-label="Webhook address"><button class="btn glassy" type="submit"><i data-ic="add"></i>Add</button></form>
+        <div class="glass fill"><div class="scroll" id="hookRows"></div></div>
       </div>
     </section>
-  </main>
+
+    <section id="t-settings">
+      <div class="head"><div class="title"><h1>Settings</h1><p class="sub" id="setSub">For this client. Only an admin can change them.</p></div></div>
+      <div class="body stack">
+        <div class="glass">
+          <div class="set-row"><span class="badge"><i data-ic="pause"></i></span><span class="mid"><b>Pause intake</b><small>Uploads are refused and webhooks are held until it is switched off.</small></span><button class="switch" role="switch" aria-checked="false" id="swPause" aria-label="Pause intake"><i></i></button></div>
+          <div class="set-row"><span class="badge"><i data-ic="people"></i></span><span class="mid"><b>Two people for mapping changes</b><small>A changed mapping waits for a second person before the file loads.</small></span><button class="switch" role="switch" aria-checked="false" id="swTwo" aria-label="Two people for mapping changes"><i></i></button></div>
+        </div>
+        <div class="glass">
+          <div class="kv"><span>Signed in as</span><b id="setWho"></b></div>
+          <div class="kv"><span>Sign-out</span><b>After 30 minutes idle, 8 hours at most</b></div>
+        </div>
+      </div>
+    </section>
+  </div></main>
 </div>
 
-<script>
-const $ = s => document.querySelector(s);
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-const amt = s => `<td class="n" title="${esc(s)}">${Number(s).toLocaleString("en-GB", {maximumFractionDigits: 0})}</td>`;
-let me = null, fields = [], required = [], statements = [], pendingId = null;
-
-async function api(path, opt = {}) {
-  const init = {method: opt.method || "GET", credentials: "same-origin", headers: {}};
-  if (opt.json) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opt.json); }
-  if (opt.form) init.body = opt.form;
-  const r = await fetch(path, init);
-  let j = null; try { j = await r.json(); } catch {}
-  if (!r.ok) {
-    if (r.status === 401 && !path.startsWith("/auth")) showLogin();
-    const d = j && j.detail;
-    throw new Error(typeof d === "string" ? d : Array.isArray(d) ? d.map(x => x.msg).join("; ") : `Error ${r.status}`);
-  }
-  return j;
-}
-function say(el, text, ok) { el.textContent = text; el.className = "msg " + (ok ? "ok" : "bad"); }
-
-async function showLogin() {
-  me = null;
-  $("#app").hidden = true; $("#login").hidden = false;
-  const c = await api("/auth/config");
-  $("#devForm").hidden = !c.dev_login;
-  $("#ssoBtn").hidden = !c.sso;
-  if (!c.dev_login && !c.sso) say($("#loginMsg"), "No sign-in method is set up.");
-}
-async function start() {
-  try { me = await api("/auth/me"); } catch { return showLogin(); }
-  $("#login").hidden = true; $("#app").hidden = false;
-  $("#who").textContent = `${me.user} · ${me.tenant} · ${me.role}`;
-  document.querySelectorAll(".needs-write").forEach(b => { b.disabled = me.role === "read_only"; if (b.disabled) b.title = "Your role is view only"; });
-  ({fields, required} = await api("/api/schema"));
-  show(location.hash.slice(1));  // the tab asked for before sign-in, if any
-}
-$("#devForm").onsubmit = async e => {
-  e.preventDefault();
-  try { await api("/auth/dev-login", {method: "POST", json: Object.fromEntries(new FormData(e.target))}); say($("#loginMsg"), ""); start(); }
-  catch (err) { say($("#loginMsg"), err.message); }
-};
-$("#logout").onclick = async () => { await api("/auth/logout", {method: "POST"}); showLogin(); };
-
-const loaders = {upload: loadStatements, mapping: loadMapping, portfolio: loadPortfolio, exceptions: loadExceptions, audit: loadAudit};
-// The URL hash is the tab: links like /#exceptions work, back and forward move between tabs.
-function go(t) { if (location.hash === "#" + t) show(t); else location.hash = t; }
-window.addEventListener("hashchange", () => { if (me) show(location.hash.slice(1)); });  // signed out: start() picks it up
-function show(t) {
-  if (!loaders[t]) { t = "upload"; history.replaceState(null, "", "#upload"); }
-  document.querySelectorAll("nav .tab[data-t]").forEach(b => b.classList.toggle("on", b.dataset.t === t));
-  document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id === "t-" + t));
-  loaders[t]().catch(err => console.warn(err));
-}
-document.querySelectorAll("nav .tab[data-t]").forEach(b => b.onclick = () => go(b.dataset.t));
-
-const statusPill = s => s === "processed" ? `<span class="pill ok" title="Checked and loaded">processed</span>`
-  : `<span class="pill warn" title="Columns need matching before it loads">needs mapping</span>`;
-
-async function loadStatements() {
-  statements = await api("/api/statements");
-  $("#stRows").innerHTML = statements.map(s => `<tr class="${s.status === "needs_mapping" ? "click" : ""}" data-id="${s.id}">
-    <td class="trunc" title="${esc(s.filename)} · ${esc(s.uploaded_by)} · ${esc(s.uploaded_at)}">${esc(s.filename)}</td>
-    <td>${esc(s.administrator)}</td><td>${statusPill(s.status)}</td><td class="n">${s.positions}</td><td class="n">${s.exceptions}</td></tr>`).join("")
-    || `<tr><td colspan="5" class="mute">No files yet.</td></tr>`;
-  $("#admins").innerHTML = [...new Set(statements.map(s => s.administrator))].map(a => `<option value="${esc(a)}">`).join("");
-  document.querySelectorAll("#stRows tr.click").forEach(tr => tr.onclick = () => { pendingId = tr.dataset.id; go("mapping"); });
-}
-$("#upForm").onsubmit = async e => {
-  e.preventDefault();
-  const btn = e.submitter; btn.disabled = true;
-  try {
-    const r = await api("/api/statements", {method: "POST", form: new FormData(e.target)});
-    e.target.file.value = "";
-    if (r.duplicate_file) say($("#upMsg"), `Already uploaded as file ${r.id}. Nothing was loaded twice.`, true);
-    else if (r.status === "processed") say($("#upMsg"), `Loaded with the saved mapping: ${r.positions} positions, ${r.exceptions} exceptions.`, true);
-    else { pendingId = r.id; say($("#upMsg"), "", true); return go("mapping"); }
-    loadStatements();
-  } catch (err) { say($("#upMsg"), err.message); }
-  finally { btn.disabled = me.role === "read_only"; }
-};
-
-async function loadMapping() {
-  say($("#mapMsg"), "", true);  // a message belongs to the file it was about
-  statements = await api("/api/statements");
-  const todo = statements.filter(s => s.status === "needs_mapping");
-  $("#mapPick").innerHTML = todo.map(s => `<option value="${s.id}">${s.id} · ${esc(s.filename)}</option>`).join("") || `<option value="">Nothing to map</option>`;
-  if (pendingId && todo.some(s => String(s.id) === String(pendingId))) $("#mapPick").value = pendingId;
-  renderMapping();
-}
-function renderMapping() {
-  const s = statements.find(x => String(x.id) === $("#mapPick").value);
-  $("#mapGo").disabled = !s || me.role === "read_only";
-  if (!s) { $("#mapRows").innerHTML = `<tr><td colspan="3" class="mute">Every file is mapped.</td></tr>`; $("#mapInfo").textContent = ""; return; }
-  pendingId = s.id;
-  const sug = s.suggestion || {mapping: {}, date_format: "%Y-%m-%d", decimal: "."};
-  $("#mapInfo").textContent = `${s.administrator} · suggested by ${sug.suggested_by || "nobody"} · * required`;
-  const opts = sel => `<option value="">(not used)</option>` + fields.map(f => `<option value="${f}" ${f === sel ? "selected" : ""}>${f}${required.includes(f) ? " *" : ""}</option>`).join("");
-  $("#mapRows").innerHTML = s.headers.map((h, i) => {
-    const vals = s.sample_rows.map(r => r[i]);
-    return `<tr><td>${esc(h)}</td><td class="mute trunc" title="${esc(vals.join(" | "))}">${esc(vals.join(" · "))}</td>
-      <td><select data-h="${esc(h)}">${opts(sug.mapping[h])}</select></td></tr>`;
-  }).join("");
-  $("#mapDate").value = sug.date_format; $("#mapDec").value = sug.decimal;
-}
-$("#mapPick").onchange = () => { say($("#mapMsg"), "", true); renderMapping(); };
-$("#mapGo").onclick = async () => {
-  const mapping = {};
-  document.querySelectorAll("#mapRows select").forEach(sel => mapping[sel.dataset.h] = sel.value || null);
-  try {
-    const r = await api(`/api/statements/${$("#mapPick").value}/mapping`, {method: "POST", json: {mapping, date_format: $("#mapDate").value, decimal: $("#mapDec").value}});
-    pendingId = null; await loadMapping();
-    say($("#mapMsg"), `Saved and loaded: ${r.positions} positions, ${r.exceptions} exceptions.`, true);
-  } catch (err) { say($("#mapMsg"), err.message); }
-};
-
-async function loadPortfolio() {
-  const rows = await api("/api/portfolio");
-  $("#pfSum").textContent = `${rows.length} positions · ${new Set(rows.map(r => r.fund_name)).size} funds`;
-  $("#pfRows").innerHTML = rows.map(r => `<tr><td>${esc(r.fund_name)}</td><td>${esc(r.lp_name)}</td><td>${esc(r.currency)}</td>
-    ${amt(r.commitment)}${amt(r.nav)}${amt(r.unfunded)}<td style="white-space:nowrap">${esc(r.as_of_date)}</td></tr>`).join("")
-    || `<tr><td colspan="7" class="mute">No positions yet.</td></tr>`;
-}
-
-async function loadExceptions() {
-  const st = $("#exStatus").value, rows = await api("/api/exceptions?status=" + st), write = me.role !== "read_only";
-  $("#exRows").innerHTML = rows.map(x => {
-    const vals = Object.values(x.raw);
-    const pills = x.rules.map(c => `<span class="pill bad" title="${esc(x.reasons_by_rule[c])}">${esc(c.split("_")[0])}</span>`).join("");
-    const act = x.status === "open"
-      ? `<div class="row" style="flex-wrap:nowrap"><input placeholder="Note" data-id="${x.id}" style="width:110px" title="What you checked or fixed" ${write ? "" : "disabled"}><button data-id="${x.id}" ${write ? "" : "disabled"} title="Mark resolved with this note">Resolve</button></div>`
-      : `<span class="mute" title="${esc(x.resolved_by)} · ${esc(x.resolved_at)}">${esc(x.resolution_note)}</span>`;
-    return `<tr><td title="File ${x.statement_id}, row ${x.row_number}">${x.statement_id}/${x.row_number}</td>
-      <td class="trunc" title="${esc(x.reasons.join("\n"))}">${esc(vals[0])}<br><span class="mute">${esc(vals[1])}</span></td><td>${pills}</td><td>${act}</td></tr>`;
-  }).join("") || `<tr><td colspan="4" class="mute">Nothing ${st}.</td></tr>`;
-  document.querySelectorAll("#exRows button[data-id]").forEach(b => b.onclick = async () => {
-    const note = $(`#exRows input[data-id="${b.dataset.id}"]`).value.trim();
-    if (!note) return say($("#exMsg"), "Add a note first.");
-    try { await api(`/api/exceptions/${b.dataset.id}/resolve`, {method: "POST", json: {note}}); say($("#exMsg"), "Resolved.", true); loadExceptions(); }
-    catch (err) { say($("#exMsg"), err.message); }
-  });
-}
-$("#exStatus").onchange = loadExceptions;
-
-async function loadAudit() {
-  const [rows, v] = await Promise.all([api("/api/audit"), api("/api/audit/verify")]);
-  $("#auChain").innerHTML = v.ok ? `<span class="pill ok" title="Every entry matches the hash before it">chain ok · ${v.events}</span>`
-    : `<span class="pill bad" title="Entry ${v.broken_at} was changed, or one before it removed">broken at ${v.broken_at}</span>`;
-  $("#auRows").innerHTML = rows.slice().reverse().map(e => {
-    const p = JSON.stringify(e.payload);
-    return `<tr><td style="white-space:nowrap">${esc(e.ts.slice(5, 16).replace("T", " "))}</td><td>${esc(e.actor.replace(/^user:/, ""))}</td>
-      <td style="white-space:nowrap">${esc(e.type.replace(/_/g, " "))}</td><td class="trunc mute" title="${esc(p)}">${esc(p)}</td></tr>`;
-  }).join("");
-}
-start();
-</script>
+<dialog class="sheet" id="sheet" aria-labelledby="sheetTitle">
+  <div class="sheet-head"><span></span><b id="sheetTitle"></b><button id="sheetClose" aria-label="Close"><i data-ic="close"></i></button></div>
+  <div class="sheet-body" id="sheetBody"></div>
+</dialog>
+<dialog class="cmd" id="cmd" aria-label="Quick actions">
+  <label class="cmd-in"><i data-ic="search"></i><input id="cmdIn" placeholder="Type a command or a page" autocomplete="off"><kbd>Esc</kbd></label>
+  <div class="cmd-list" id="cmdList" role="listbox"></div>
+</dialog>
+<div id="toasts" aria-live="polite"></div>
+<div id="tip" role="tooltip"></div>
 </body>
 </html>
