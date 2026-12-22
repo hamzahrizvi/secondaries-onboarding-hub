@@ -342,7 +342,7 @@ def day(v, what: str) -> date:
             raise ValueError
         return date.fromisoformat(v)
     except (TypeError, ValueError):
-        raise HTTPException(422, f"{what} must be a date as YYYY-MM-DD.") from None
+        raise HTTPException(422, f"The {what} must be a date written as YYYY-MM-DD.") from None
 
 
 def number(v, what: str) -> Decimal:
@@ -351,7 +351,7 @@ def number(v, what: str) -> Decimal:
     except InvalidOperation:
         d = None
     if d is None or not d.is_finite():
-        raise HTTPException(422, f"{what} must be a number.")
+        raise HTTPException(422, f"The {what} must be a number.")
     return Decimal(format(d, "f"))  # 1E+2 -> 100, so echoed values read normally
 
 
@@ -381,15 +381,17 @@ def shown(flow: dict) -> dict:
 def roll(con, tenant: str, fund, lp, reference_date, close_date) -> dict:
     """The roll-forward for an interest, with the contract's 404 and 422 answers."""
     if not (fund or "").strip() or not (lp or "").strip() or not reference_date:
-        raise HTTPException(422, "fund, lp and reference_date are required.")
-    r = day(reference_date, "reference_date")
-    c = day(close_date, "close_date") if close_date else datetime.now(UTC).date()
+        raise HTTPException(422, "Pick a fund, an LP and a reference date.")
+    r = day(reference_date, "reference date")
+    c = day(close_date, "closing date") if close_date else datetime.now(UTC).date()
     if c < r:
-        raise HTTPException(422, f"close_date {c.isoformat()} is before reference_date {r.isoformat()}.")
+        raise HTTPException(422, "The closing date is before the reference date.")
     try:
         return pricing.roll_forward(interest_positions(con, tenant, fund, lp), interest_flows(con, tenant, fund, lp), r, c)
     except LookupError:
-        raise HTTPException(404, f"No loaded position for this fund and LP on {r.isoformat()}.") from None
+        held = sorted({p["as_of_date"].isoformat() for p in interest_positions(con, tenant, fund, lp)}, reverse=True)
+        raise HTTPException(404, f"No loaded position for this fund and LP on {r.isoformat()}."
+                            + (f" Loaded: {', '.join(held)}." if held else "")) from None
     except ValueError as e:
         raise HTTPException(422, str(e)) from None
 
@@ -450,8 +452,8 @@ def stored_rows(st) -> list:
 def process(con, st, checked: list) -> tuple[int, int]:
     """Under the lock: the duplicate rule against loaded positions, then the inserts. Returns (positions, exceptions)."""
     key = lambda f, l, d: (" ".join(f.split()).casefold(), " ".join(l.split()).casefold(), d)
-    loaded = {key(r["fund_name"], r["lp_name"], r["as_of_date"])
-              for r in con.execute("SELECT fund_name, lp_name, as_of_date FROM positions WHERE tenant = ?", (st["tenant"],))}
+    loaded = {key(r["fund_name"], r["lp_name"], r["as_of_date"]): r["statement_id"]
+              for r in con.execute("SELECT fund_name, lp_name, as_of_date, statement_id FROM positions WHERE tenant = ?", (st["tenant"],))}
     seen, pos, exc = set(), [], []
     cols = ["fund_name", "lp_name", "as_of_date", "currency", *ingest.MONEY]
     for n, cells, v, problems in checked:
@@ -459,7 +461,7 @@ def process(con, st, checked: list) -> tuple[int, int]:
             k = key(v["fund_name"], v["lp_name"], v["as_of_date"].isoformat())
             if k in seen or k in loaded:
                 problems.append(("R5_duplicate", "Same fund, LP and date already appear earlier in this file." if k in seen
-                                 else "Same fund, LP and date are already loaded from another statement."))
+                                 else f"Same fund, LP and date are already loaded from file {loaded[k]}."))
             seen.add(k)
         if problems:
             exc.append((st["tenant"], st["id"], n, json.dumps(problems), json.dumps({h: ingest.text(c) for h, c in cells.items()})))
@@ -619,7 +621,9 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, e: RequestValidationError):
-        return JSONResponse({"detail": jsonable(e.errors()), "request_id": getattr(request.state, "rid", None)}, 422)
+        # detail is a sentence for people; errors keeps pydantic's list for programs
+        errors = jsonable(e.errors())
+        return JSONResponse({"detail": plain(errors), "errors": errors, "request_id": getattr(request.state, "rid", None)}, 422)
 
     con = sqlite3.connect(db_path, check_same_thread=False)
     con.row_factory = sqlite3.Row
@@ -728,6 +732,8 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             headers, rows = ingest.read_table(data, name)
         except ValueError as e:
             reject(422, str(e))
+        if not rows:
+            reject(422, "The file has no data rows.")
         sample = [cells for _, cells in rows[:3]]
         with tx(app_) as con:
             saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()
@@ -854,6 +860,18 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
                   "rejected_by_id": u["uid"], "note": body.note})
         return statement_view(con.execute("SELECT * FROM statements WHERE id = ?", (st["id"],)).fetchone())
 
+    @app.post("/api/statements/{sid}/discard")
+    def discard(sid: str, u: dict = Depends(writer), con=DB):
+        st = owned(con, "statements", sid, u["tenant"])
+        if st["status"] not in ("needs_mapping", "awaiting_approval"):
+            raise HTTPException(409, "Only a file waiting for mapping or approval can be discarded.")
+        # the hash is set aside so the same file can be uploaded again; the audit entry keeps the real one
+        con.execute("UPDATE statements SET status = 'discarded', pending_json = NULL, pending_by = NULL, pending_by_id = NULL, "
+                    "sha256 = ? WHERE id = ?", (f"{st['sha256']}:discarded:{st['id']}", st["id"]))
+        audit.log(con, u["tenant"], actor(u), "statement_discarded", {"statement_id": st["id"], "filename": st["filename"],
+                  "administrator": st["administrator"], "was": st["status"], "sha256": st["sha256"]})
+        return statement_view(con.execute("SELECT * FROM statements WHERE id = ?", (st["id"],)).fetchone())
+
     # ---- settings ----
     @app.get("/api/settings")
     def get_settings(u: dict = Depends(who), con=DB):
@@ -913,12 +931,16 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     def add_webhook(body: WebhookIn, request: Request, u: dict = Depends(admin)):
         p = urlparse(body.url)
         if p.scheme not in ("http", "https") or not p.hostname:
-            raise HTTPException(422, "url must be an http or https URL.")
+            raise HTTPException(422, "The URL must start with http:// or https://.")
+        if p.scheme != "https" and not dev_login:
+            raise HTTPException(422, "Webhooks need an https URL.")
         # DNS lookup outside the app lock. A host that does not resolve yet is accepted: the sender checks again.
         if not request.app.state.allow_private_webhooks and host_is_global(p.hostname) is False:
             raise HTTPException(422, "url must point to a public address (not loopback, private, link-local or reserved).")
         secret = secrets.token_hex(32)
         with tx(request.app) as con:
+            if con.execute("SELECT 1 FROM webhooks WHERE tenant = ? AND url = ?", (u["tenant"], body.url)).fetchone():
+                raise HTTPException(409, "This client already has a webhook with that URL.")
             if con.execute("SELECT count(*) FROM webhooks WHERE tenant = ?", (u["tenant"],)).fetchone()[0] >= MAX_WEBHOOKS:
                 raise HTTPException(422, f"A client can have at most {MAX_WEBHOOKS} webhooks.")
             cur = con.execute("INSERT INTO webhooks (tenant, url, secret, created_at) VALUES (?,?,?,?)",
@@ -1001,17 +1023,17 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     @app.post("/api/cashflows", status_code=201)
     def add_cashflow(body: CashflowIn, u: dict = Depends(writer), con=DB):
         if body.type not in ("call", "distribution"):
-            raise HTTPException(422, "type must be call or distribution.")
+            raise HTTPException(422, "The type must be call or distribution.")
         amount = number(body.amount, "amount")
         if amount <= 0:
-            raise HTTPException(422, "amount must be above zero.")
+            raise HTTPException(422, "The amount must be above zero.")
         on = day(body.date, "date")
         held = interest_positions(con, u["tenant"], body.fund_name, body.lp_name)
         if not held:
             raise HTTPException(404, "No loaded positions for this fund and LP.")
         latest = max(p["as_of_date"] for p in held)
         if on <= latest:
-            raise HTTPException(422, f"date must be after the latest statement, dated {latest.isoformat()}: "
+            raise HTTPException(422, f"The date must be after the latest statement, dated {latest.isoformat()}: "
                                      "that statement already includes flows up to its date.")
         if any(f["date"] == on.isoformat() and f["type"] == body.type and Decimal(f["amount"]) == amount
                for f in interest_flows(con, u["tenant"], body.fund_name, body.lp_name)):
@@ -1031,13 +1053,19 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     @app.post("/api/bids", status_code=201)
     def add_bid(body: BidIn, u: dict = Depends(writer), con=DB):
         if not body.bidder:
-            raise HTTPException(422, "bidder is required.")
-        pct = number(body.pct_of_nav, "pct_of_nav")
+            raise HTTPException(422, "Add a bidder.")
+        pct = number(body.pct_of_nav, "bid as % of NAV")
         rf = roll(con, u["tenant"], body.fund_name, body.lp_name, body.reference_date, body.close_date)
         try:
             bid = pricing.price_bid(rf, pct)
-        except ValueError as e:
-            raise HTTPException(422, str(e)) from None
+        except ValueError:
+            raise HTTPException(422, "The bid must be above 0% and at most 200% of NAV, with up to 4 decimal places.") from None
+        for r in con.execute("SELECT body_json FROM bids WHERE tenant = ?", (u["tenant"],)):
+            b = json.loads(r["body_json"])
+            if (ikey(b["fund_name"]), ikey(b["lp_name"]), b["reference_date"], b["close_date"], ikey(b["bidder"])) == (
+                    ikey(rf["fund_name"]), ikey(rf["lp_name"]), rf["reference_date"], rf["close_date"], ikey(body.bidder)) \
+                    and Decimal(b["pct_of_nav"]) == pct:
+                raise HTTPException(409, "This bid is already saved.")
         out = {"fund_name": rf["fund_name"], "lp_name": rf["lp_name"], "currency": rf["currency"],
                "reference_date": rf["reference_date"], "close_date": rf["close_date"], "bidder": body.bidder,
                "nav_reference": rf["nav_reference"], "adjusted_nav": rf["adjusted_nav"], "unfunded_close": rf["unfunded_close"],
@@ -1063,6 +1091,33 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
 
 def jsonable(errors: list) -> list:
     return json.loads(json.dumps(errors, default=str))
+
+
+NAMES = {"note": "a note", "url": "a URL", "user": "a name", "tenant": "a client", "role": "a role", "bidder": "a bidder",
+         "fund_name": "a fund", "lp_name": "an LP", "date": "a date", "type": "a type", "amount": "an amount",
+         "pct_of_nav": "a bid as % of NAV", "reference_date": "a reference date", "close_date": "a closing date",
+         "mapping": "a mapping", "date_format": "a date format", "decimal": "a decimal mark", "file": "a file",
+         "administrator": "an administrator"}
+TOO_LONG = {"note": "Notes are", "url": "URLs are", "bidder": "Bidder names are", "user": "Names are"}
+
+
+def plain(errors: list) -> str:
+    """Pydantic's errors as sentences a person can act on: "Add a note.", "Notes are up to 2,000 characters." """
+    out = []
+    for e in errors:
+        field = next((x for x in reversed(e.get("loc", ())) if isinstance(x, str) and x not in ("body", "query")), "")
+        name, kind, ctx = NAMES.get(field, field.replace("_", " ") or "the request"), e.get("type", ""), e.get("ctx") or {}
+        if kind in ("missing", "string_too_short"):
+            out.append(f"Add {name}.")
+        elif kind == "string_too_long":
+            out.append(f"{TOO_LONG.get(field, field.replace('_', ' ').capitalize() + ' is')} up to {ctx.get('max_length', 0):,} characters.")
+        elif kind == "literal_error":
+            out.append(f"Choose {name}: {ctx.get('expected', '')}.")
+        elif kind == "json_invalid":
+            out.append("The request body is not valid JSON.")
+        else:
+            out.append(f"Check {name}: {e.get('msg', 'not valid')}.")
+    return " ".join(dict.fromkeys(out)) or "Check the request."
 
 
 # The served app reads the repo's .env under the real environment (a variable already set always wins).

@@ -25,9 +25,9 @@ Short answers to what a bank's vendor review usually asks, for this version of t
    trimmed and lower-cased. The audit entry has both names and both ids. An admin can switch two-person
    approval off at any time; the switch is audited (`two_person_mapping_off`) but takes effect at once, so this
    control guards against an analyst, not against an admin. *Pause intake* stops loading: uploads, mapping
-   confirms and approvals answer 423 (rejecting a waiting mapping still works). A file whose upload passed
-   the pause check just before the pause can still load; its webhook events are held, each for the webhooks
-   that existed at that moment, and sent when intake resumes. A held event is never skipped for the five-send
+   confirms and approvals answer 423 (rejecting a waiting mapping still works). The pause applies to requests
+   that start after it: an upload already being read when the pause is switched on finishes and loads, and
+   its webhook events are held, each for the webhooks that existed at that moment, and sent when intake resumes. A held event is never skipped for the five-send
    limit: it waits until a send finishes.
 7. **Is data encrypted at rest?** No. SQLite is a plain file. Disk encryption of the host is the only cover today.
 8. **Is data encrypted in transit?** Only if it is deployed behind TLS; the app itself serves plain HTTP.

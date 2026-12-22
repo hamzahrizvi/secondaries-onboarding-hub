@@ -32,7 +32,16 @@ suggestion. Added columns alone do not trigger this (they are ignored).
 2. Confirm. The new mapping replaces the old one for this administrator and the file is processed.
 3. Look at **Exceptions** for that file. A burst of R0 on one field means a wrong date format or decimal mark;
    a burst of R1 or R2 often means two money columns are swapped.
-4. A processed file cannot be mapped again (the API answers 409) and there is no "unload" in this version.
+4. A file uploaded by mistake can be discarded while it waits for mapping or approval (hold **Discard** on
+   Mapping); it leaves the queue, the discard is audited and the same file can be uploaded again later.
+   A processed file cannot be mapped again (the API answers 409) and there is no "unload" in this version.
    If a wrong mapping loaded rows that passed every check, escalate to an admin before anyone uses the
    positions: the fix today is a manual database change, which the audit log will not cover.
 5. If the administrator renamed itself, upload under the new name; it starts with no saved mapping.
+
+## Pausing intake for a client
+
+Settings, **Pause intake** (admin). From then on uploads, mapping confirms and approvals answer 423 and nothing
+new loads. The pause applies to requests that start after it: an upload whose file is already being read
+finishes and loads, and its webhook posts are held. Resuming sends the held posts, only to webhooks that
+existed when the file loaded, a few at a time; none is dropped.

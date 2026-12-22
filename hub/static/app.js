@@ -68,14 +68,40 @@ async function api(path, opt = {}) {
 }
 const fail = err => toast(err.message + (err.rid ? ` (ref ${err.rid.slice(0, 8)})` : ""), false);
 
+// ok: true (green), false (red) or "warn" (amber). Bottom centre, 3 s, at most two on screen.
 function toast(text, ok = true) {
-  const t = document.createElement("div");
-  t.className = "toast " + (ok ? "ok" : "bad");
-  t.setAttribute("role", ok ? "status" : "alert");
-  t.innerHTML = ic(ok ? "check" : "warning") + `<span>${esc(text)}</span>`;
+  const t = document.createElement("div"), tone = ok === "warn" ? "warn" : ok ? "ok" : "bad";
+  t.className = "toast " + tone;
+  t.setAttribute("role", tone === "ok" ? "status" : "alert");
+  t.innerHTML = ic(tone === "ok" ? "check" : "warning") + `<span>${esc(text)}</span>`;
   $("#toasts").append(t);
-  setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 320); }, ok ? 3200 : 6000);
+  $$("#toasts .toast:not(.out)").slice(0, -2).forEach(x => { x.classList.add("out"); setTimeout(() => x.remove(), 320); });
+  setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 320); }, 3000);
 }
+const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const loadedText = r => `${plural(r.positions, "position")}, ${plural(r.exceptions, "exception")}`;
+// After a load: when every row is already loaded from an earlier file, say so in amber rather than green.
+async function loaded(r, how) {
+  if (!r.positions && r.exceptions) {
+    const ex = (await api("/api/exceptions?status=open").catch(() => [])).filter(x => x.statement_id === r.id);
+    const from = ex.map(x => ((x.reasons_by_rule || {}).R5_duplicate || "").match(/from file (\d+)/)?.[1]);
+    if (ex.length === r.exceptions && from.every(Boolean))
+      return toast(`Every row is already loaded from file ${[...new Set(from)].join(", ")}. Restatements are not supported yet.`, "warn");
+  }
+  toast(`${how}: ${loadedText(r)}.`);
+}
+
+// ---- every write goes through here: the button is disabled with a spinner while it runs, so a double
+// click or a second Enter sends one request ----
+async function busy(btn, work) {
+  if (!btn || btn.dataset.busy) return;
+  btn.dataset.busy = "1"; btn.disabled = true; btn.classList.add("spin");
+  try { return await work(); }
+  finally { delete btn.dataset.busy; btn.classList.remove("spin"); btn.disabled = btn.hasAttribute("data-off") || me?.role === "read_only"; }
+}
+// a button a page turns off on purpose (nothing to confirm, not an admin) stays off after busy() is done with it
+const setOff = (el, off) => { el.disabled = off; el.toggleAttribute("data-off", off); };
+const submitter = (form, e) => e.submitter || $("button[type=submit], button:not([type])", form);
 
 // ---- one hover bubble for the whole page, placed where there is room ----
 const tip = $("#tip");
@@ -127,7 +153,7 @@ function hold(btn, done) {
   btn.addEventListener("keydown", e => { if ((e.key === " " || e.key === "Enter") && !e.repeat) { e.preventDefault(); down(); } });
   btn.addEventListener("keyup", up);
   btn.addEventListener("contextmenu", e => e.preventDefault());
-  btn.firstElementChild.addEventListener("transitionend", () => { if (btn.classList.contains("down")) { up(); done(); } });
+  btn.firstElementChild.addEventListener("transitionend", () => { if (btn.classList.contains("down")) { up(); busy(btn, done); } });
 }
 
 // ---- a figure that counts up to its value ----
@@ -173,10 +199,12 @@ async function start() {
   counts();
   show(location.hash.slice(1));  // the page asked for before sign-in, if any
 }
-$("#devForm").onsubmit = async e => {
+$("#devForm").onsubmit = e => {
   e.preventDefault();
-  try { await api("/auth/dev-login", {method: "POST", json: Object.fromEntries(new FormData(e.target))}); $("#loginMsg").textContent = ""; start(); }
-  catch (err) { $("#loginMsg").textContent = err.message; }
+  busy(submitter(e.target, e), async () => {
+    try { await api("/auth/dev-login", {method: "POST", json: Object.fromEntries(new FormData(e.target))}); $("#loginMsg").textContent = ""; start(); }
+    catch (err) { $("#loginMsg").textContent = err.message; }
+  });
 };
 async function signOut() { await api("/auth/logout", {method: "POST"}).catch(() => {}); showLogin(); }
 $("#logout").onclick = signOut;
@@ -212,15 +240,15 @@ $("#refresh").onclick = () => {
 
 // Upload
 const STATUS = {processed: ["check", "ok", "Checked and loaded"], needs_mapping: ["tune", "wait", "Needs its columns matched"],
-                awaiting_approval: ["people", "wait", "Mapping change waiting for a second person"]};
+                awaiting_approval: ["people", "wait", "Mapping change waiting for a second person"], discarded: ["trash", "", "Discarded"]};
 const statusIcon = s => state(...(STATUS[s] || ["clock", "", s]));
 let statements = [], pendingId = null;
 async function loadUpload() {
   if (!statements.length) skel($("#stRows"));
   statements = await api("/api/statements");
-  $("#stRows").innerHTML = statements.map(s => `<div class="tr st-row ${s.status !== "processed" ? "click" : ""}" data-id="${s.id}" data-status="${s.status}">
+  $("#stRows").innerHTML = statements.map(s => `<div class="tr st-row ${s.status === "needs_mapping" || s.status === "awaiting_approval" ? "click" : ""} ${s.status === "discarded" ? "out" : ""}" data-id="${s.id}" data-status="${s.status}">
       ${statusIcon(s.status)}<span class="mid"><b>${esc(s.filename)}</b><small>${esc(s.administrator)} · ${esc(s.uploaded_by)} · ${when(s.uploaded_at)}</small></span>
-      <span class="amt hide-phone" data-tip="${s.positions} positions, ${s.exceptions} exceptions">${s.positions}<span class="dim"> / ${s.exceptions}</span></span></div>`).join("")
+      <span class="amt hide-phone" data-tip="${loadedText(s)}">${s.positions}<span class="dim"> / ${s.exceptions}</span></span></div>`).join("")
     || `<p class="empty">No files yet. Your first one appears here.</p>`;
   stagger($("#stRows"));
   $("#admins").innerHTML = [...new Set(statements.map(s => s.administrator))].map(a => `<option value="${esc(a)}">`).join("");
@@ -231,20 +259,25 @@ fileIn.onchange = () => { $("#dropName").textContent = fileIn.files[0]?.name || 
 const drop = $("#drop");
 drop.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("over"); });
 drop.addEventListener("dragleave", () => drop.classList.remove("over"));
-drop.addEventListener("drop", e => { e.preventDefault(); drop.classList.remove("over"); fileIn.files = e.dataTransfer.files; fileIn.onchange(); });
-$("#upForm").onsubmit = async e => {
+drop.addEventListener("drop", e => { e.preventDefault(); drop.classList.remove("over"); if (!fileIn.disabled) { fileIn.files = e.dataTransfer.files; fileIn.onchange(); } });
+$("#upForm").onsubmit = e => {
   e.preventDefault();
-  const btn = e.submitter || $("#upForm button"); btn.disabled = true;
   $("#upMsg").textContent = "";
-  try {
-    const r = await api("/api/statements", {method: "POST", form: new FormData(e.target)});
-    fileIn.value = ""; fileIn.onchange();
-    if (r.duplicate_file) toast(`Already uploaded as file ${r.id}. Nothing was loaded twice.`);
-    else if (r.status === "processed") toast(`Loaded with the saved mapping: ${r.positions} positions, ${r.exceptions} exceptions.`);
-    else { pendingId = r.id; counts(); return go("mapping"); }
-    counts(); loadUpload();
-  } catch (err) { $("#upMsg").textContent = err.message; }
-  finally { btn.disabled = me.role === "read_only"; }
+  busy(submitter(e.target, e), async () => {
+    try {
+      const r = await api("/api/statements", {method: "POST", form: new FormData(e.target)});
+      fileIn.value = ""; fileIn.onchange();
+      const waits = r.status === "needs_mapping" || r.status === "awaiting_approval";
+      if (r.duplicate_file && waits) {
+        toast(r.status === "needs_mapping" ? "Already uploaded and waiting for mapping." : "Already uploaded and waiting for approval.");
+        pendingId = r.id; counts(); return go(r.status === "needs_mapping" ? "mapping" : "approvals");
+      }
+      if (r.duplicate_file) toast(`Already uploaded as file ${r.id}. Nothing was loaded twice.`);
+      else if (r.status === "processed") await loaded(r, "Loaded with the saved mapping");
+      else { pendingId = r.id; counts(); return go("mapping"); }
+      counts(); loadUpload();
+    } catch (err) { $("#upMsg").textContent = err.message; }
+  });
 };
 
 // Mapping
@@ -262,7 +295,7 @@ async function loadMapping() {
 }
 function renderMapping() {
   const s = statements.find(x => String(x.id) === $("#mapPick").value);
-  $("#mapGo").disabled = !s || me.role === "read_only";
+  [$("#mapGo"), $("#mapDrop")].forEach(b => setOff(b, !s || me.role === "read_only"));
   if (!s) {
     $("#mapRows").innerHTML = `<p class="empty">Every file is mapped. A file with a new layout shows up here.</p>`;
     $("#mapBy").innerHTML = ""; $("#mapInfo").textContent = "Match each column once; the next file from this administrator loads on its own.";
@@ -270,7 +303,7 @@ function renderMapping() {
   }
   pendingId = s.id;
   const sug = s.suggestion || {mapping: {}, date_format: "%Y-%m-%d", decimal: "."};
-  $("#mapInfo").textContent = `${s.administrator}, ${s.headers.length} columns. Starred targets are required.`;
+  $("#mapInfo").textContent = `${s.administrator}, ${plural(s.headers.length, "column")}. Starred targets are required.`;
   $("#mapBy").innerHTML = sug.suggested_by === "llm" ? state("spark", "info", "Suggested by the model from the headers and 3 sample rows")
     : state("cpu", "", "Suggested by the built-in matcher (no model)");
   $("#mapDate").innerHTML = [...new Set([sug.date_format, ...DATE_FORMATS])].map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join("");
@@ -290,7 +323,16 @@ hold($("#mapGo"), async () => {
   try {
     const r = await api(`/api/statements/${$("#mapPick").value}/mapping`, {method: "POST", json: {mapping, date_format: $("#mapDate").value, decimal: $("#mapDec").value}});
     pendingId = null; counts(); await loadMapping();
-    toast(r.status === "awaiting_approval" ? "Mapping changed: it loads once a second person approves it." : `Saved and loaded: ${r.positions} positions, ${r.exceptions} exceptions.`);
+    if (r.status === "awaiting_approval") toast("Mapping saved: it loads once a second person approves it.");
+    else await loaded(r, "Saved and loaded");
+  } catch (err) { $("#mapMsg").textContent = err.message; }
+});
+hold($("#mapDrop"), async () => {
+  const id = $("#mapPick").value;
+  try {
+    await api(`/api/statements/${id}/discard`, {method: "POST"});
+    pendingId = null; counts(); await loadMapping();
+    toast(`File ${id} discarded. Nothing from it was loaded.`);
   } catch (err) { $("#mapMsg").textContent = err.message; }
 });
 
@@ -307,19 +349,20 @@ async function loadExceptions() {
     const vals = Object.values(x.raw);
     const pills = x.rules.map(c => `<span class="pill stop" tabindex="0" data-tip="${esc(x.reasons_by_rule[c])}">${esc(c.split("_")[0])} ${esc(RULES[c] || "")}</span>`).join("");
     const act = x.status === "open"
-      ? `<input class="field small note" placeholder="Note" data-id="${x.id}" aria-label="Note for row ${x.row_number}" ${write ? "" : "disabled"}>
+      ? `<input class="field small note" placeholder="Note" maxlength="2000" data-id="${x.id}" aria-label="Note for row ${x.row_number}" ${write ? "" : "disabled"}>
          <button class="round small" data-id="${x.id}" data-tip="Resolve with this note" aria-label="Resolve" ${write ? "" : "disabled"}>${ic("tick")}</button>`
       : `${state("check", "ok", `Resolved by ${x.resolved_by}, ${when(x.resolved_at)}`)}<span class="done" data-tip="${esc(x.resolution_note)}">${esc(x.resolution_note)}</span>`;
-    return `<div class="tr ex-row"><span class="mid"><b data-tip="File ${x.statement_id}, row ${x.row_number}">${esc(vals[0])}</b><small>${esc(vals[1])} · file ${x.statement_id}, row ${x.row_number}</small>
+    return `<div class="tr ex-row"><span class="mid"><b data-tip="File ${x.statement_id}, row ${x.row_number}">${esc(vals[0])}</b><small><span>${esc(vals[1])}</span><span class="sep"> · </span><span>file ${x.statement_id}, row ${x.row_number}</span></small>
       <span class="pills">${pills}</span></span>${act}</div>`;
   }).join("") || `<p class="empty">${exShow === "open" ? "Nothing open. Every loaded row passed or was resolved." : "Nothing resolved yet."}</p>`;
   stagger($("#exRows"));
-  $$("#exRows button[data-id]").forEach(b => b.onclick = async () => {
+  $$("#exRows button[data-id]").forEach(b => b.onclick = () => busy(b, async () => {
     const note = $(`#exRows input[data-id="${b.dataset.id}"]`).value.trim();
     if (!note) return toast("Add a note first: what you checked or fixed.", false);
     try { await api(`/api/exceptions/${b.dataset.id}/resolve`, {method: "POST", json: {note}}); toast("Resolved."); counts(); loadExceptions(); }
     catch (err) { fail(err); }
-  });
+  }));
+  $$("#exRows input.note").forEach(i => i.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); $(`#exRows button[data-id="${i.dataset.id}"]`).click(); } });
 }
 $$("#exStatus .chip").forEach(c => c.onclick = () => { exShow = c.dataset.s; loadExceptions().catch(fail); });
 
@@ -339,15 +382,15 @@ async function loadApprovals() {
   const why = mine ? "You changed this mapping, so a second person has to decide" : me.role === "read_only" ? "Your role is view only" : "";
   d.innerHTML = `<h2>${esc(s.administrator)}<span class="right dim">${esc(s.pending.date_format)} · ${s.pending.decimal === "," ? "1.234,56" : "1,234.56"}</span></h2>
     <div class="scroll">${s.headers.map(h => `<div class="kv"><span>${esc(h)}</span><b>${esc(LABELS[s.pending.mapping[h]] || "Not used")}</b></div>`).join("")}</div>
-    <div class="approve-foot"><input class="field small" id="apNote" placeholder="Note (needed to reject)" ${can ? "" : "disabled"}>
+    <div class="approve-foot"><input class="field small" id="apNote" placeholder="Note (needed to reject)" maxlength="2000" ${can ? "" : "disabled"}>
       <button class="btn glassy small" id="apReject" ${can ? "" : "disabled"} ${why ? `data-tip="${esc(why)}"` : ""}>Reject</button>
       <button class="btn white small hold" id="apGo" ${can ? "" : "disabled"} data-tip="${esc(why || "Hold to approve and load the file")}"><i></i><span>Approve</span></button></div>`;
-  $("#apReject").onclick = async () => {
+  $("#apReject").onclick = () => busy($("#apReject"), async () => {
     try { await api(`/api/statements/${s.id}/reject`, {method: "POST", json: {note: $("#apNote").value}}); toast("Rejected: the file is back in Mapping."); counts(); loadApprovals(); }
     catch (err) { fail(err); }
-  };
+  });
   hold($("#apGo"), async () => {
-    try { const r = await api(`/api/statements/${s.id}/approve`, {method: "POST", json: {note: $("#apNote").value}}); toast(`Approved and loaded: ${r.positions} positions, ${r.exceptions} exceptions.`); counts(); loadApprovals(); }
+    try { const r = await api(`/api/statements/${s.id}/approve`, {method: "POST", json: {note: $("#apNote").value}}); await loaded(r, "Approved and loaded"); counts(); loadApprovals(); }
     catch (err) { fail(err); }
   });
 }
@@ -356,7 +399,7 @@ async function loadApprovals() {
 async function loadPortfolio() {
   if (!$("#pfRows").children.length) skel($("#pfRows"));
   const rows = await api("/api/portfolio");
-  $("#pfSum").textContent = `${rows.length} positions in ${new Set(rows.map(r => r.fund_name)).size} funds. Only rows that passed every check.`;
+  $("#pfSum").textContent = `${plural(rows.length, "position")} in ${plural(new Set(rows.map(r => r.fund_name)).size, "fund")}. Only rows that passed every check.`;
   const by = {};
   rows.forEach(r => { const t = by[r.currency] ||= {commitment: 0, nav: 0, unfunded: 0}; for (const k in t) t[k] += Number(r[k]); });
   const ccys = Object.keys(by).sort();
@@ -387,6 +430,7 @@ async function loadPricing() {
   interests = [...by.values()].map(e => ({...e, dates: [...e.dates].sort().reverse()})).sort((a, b) => (a.fund + a.lp).localeCompare(b.fund + b.lp));
   const was = $("#prInt").value;
   $("#prInt").innerHTML = interests.map(i => `<option value="${esc(i.key)}">${esc(i.fund)} · ${esc(i.lp)}</option>`).join("") || `<option value="">No positions loaded yet</option>`;
+  $("#prPick").disabled = !interests.length;
   // keep the choice; else the interest bid on last; else the first with two quarters loaded, so there is something to roll forward
   const last = allBids.reduce((a, b) => (!a || b.id > a.id ? b : a), null), lastKey = last && ikey(last.fund_name) + "|" + ikey(last.lp_name);
   $("#prInt").value = [was, lastKey].find(k => interests.some(i => i.key === k)) || (interests.find(i => i.dates.length > 1) || interests[0] || {key: ""}).key;
@@ -396,22 +440,38 @@ async function loadPricing() {
 }
 function prDates(reset) {
   const it = prIt(), was = $("#prRef").value;
-  $("#prRef").innerHTML = it ? it.dates.map(d => `<option>${d}</option>`).join("") : "";
-  if (it) $("#prRef").value = !reset && it.dates.includes(was) ? was : it.dates[Math.min(1, it.dates.length - 1)];
+  $("#prRefDates").innerHTML = it ? it.dates.map(d => `<option value="${d}">`).join("") : "";
+  if (it) $("#prRef").value = !reset && was ? was : it.dates[Math.min(1, it.dates.length - 1)];
   $("#prClose").min = $("#prRef").value || "";
+  $("#prPick").innerHTML = it ? `<span class="mid"><b>${esc(it.fund)}</b><small>${esc(it.lp)}</small></span>${ic("chevron")}`
+    : `<span class="mid"><b>No positions loaded yet</b><small>Load a statement first</small></span>`;
+}
+$("#prPick").onclick = () => {
+  const body = openSheet("Fund interest", interests.map(i => `<button class="tr ${i.key === $("#prInt").value ? "on" : ""}" data-k="${esc(i.key)}">
+      <span class="mid"><b>${esc(i.fund)}</b><small>${esc(i.lp)}</small></span><span class="when">${esc(i.dates[0])}</span></button>`).join(""));
+  $$("button[data-k]", body).forEach(b => b.onclick = () => {
+    $("#prInt").value = b.dataset.k; sheet.close(); prDates(true); renderPricing().catch(fail);
+  });
+};
+function prError(err) {  // the figures go, so nothing stale is left on screen; the reason shows where they were
+  prRf = null;
+  $("#prFall").innerHTML = `<p class="empty err" role="alert">${ic("warning")} ${esc(err.message)}</p>`;
+  $("#prFlows").innerHTML = $("#prBids").innerHTML = "";
+  bidCalc();
 }
 async function renderPricing() {
   const it = prIt(), write = me.role !== "read_only";
-  $$("#bidForm input, #bidForm button, #prAdd").forEach(el => el.disabled = !it || !write);
+  $$("#bidForm input, #bidForm button, #prAdd").forEach(el => setOff(el, !it || !write));
   if (!it) {
     prRf = null;
     $("#prFall").innerHTML = `<p class="empty">Load a statement and its positions can be priced here.</p>`;
     $("#prFlows").innerHTML = $("#prBids").innerHTML = ""; bidCalc(); return;
   }
   const q = new URLSearchParams({fund: it.fund, lp: it.lp, reference_date: $("#prRef").value, close_date: $("#prClose").value});
-  let bids;
-  try { [prRf, bids] = await Promise.all([api("/api/rollforward?" + q), api(`/api/bids?${new URLSearchParams({fund: it.fund, lp: it.lp})}`)]); }
-  catch (err) { prRf = null; bidCalc(); throw err; }
+  let bids, notices;
+  const iq = new URLSearchParams({fund: it.fund, lp: it.lp});
+  try { [prRf, bids, notices] = await Promise.all([api("/api/rollforward?" + q), api(`/api/bids?${iq}`), api(`/api/cashflows?${iq}`)]); }
+  catch (err) { return prError(err); }
   const r = prRf, n = k => Number(r[k]);
   const top = Math.max(n("nav_reference"), n("nav_reference") + n("calls_since"), n("adjusted_nav"), 1);
   const pc = v => Math.max(0, v / top * 100) + "%";
@@ -427,14 +487,19 @@ async function renderPricing() {
     r.warnings.map(w => `<p class="warn" data-tip="${esc(w)}">${ic("warning")} ${esc(w.split(":")[0])}</p>`).join("");
   requestAnimationFrame(() => $$("#prFall .bar i").forEach(i => { i.style.setProperty("--a", i.dataset.a); i.style.setProperty("--w", i.dataset.w); }));
   $$("#prFall .v[data-n]").forEach(el => countUp(el, Number(el.dataset.n), money));
-  $("#prFlows").innerHTML = r.flows.map(f => {
+  // notices outside the window stay in the list, dimmed, with the reason they do not count
+  const counted = new Set(r.flows.map(f => f.source)), L = r.latest_reported?.as_of_date || r.reference_date;
+  const why = n => n.date > r.close_date ? "after closing" : n.date <= r.reference_date ? "before the reference date" : `covered by the ${L} statement`;
+  const rows = [...r.flows.map(f => ({...f})), ...notices.filter(n => !counted.has(`manual:${n.id}`)).map(n => ({...n, source: `manual:${n.id}`, out: why(n)}))]
+    .sort((a, b) => a.date.localeCompare(b.date));
+  $("#prFlows").innerHTML = rows.map(f => {
     const stmt = f.source.startsWith("statement:");
-    return `<div class="tr">${state(stmt ? "file" : "coin", stmt ? "info" : "", stmt ? `From statement file ${f.source.split(":")[1]}` : `From a notice entered here (${f.source})`)}
-      <span class="mid"><b>${f.type === "call" ? "Capital call" : "Distribution"}</b><small>${f.date} · ${esc(f.source)}</small></span>
+    return `<div class="tr ${f.out ? "out" : ""}">${state(stmt ? "file" : "coin", stmt ? "info" : "", f.out ? `Not counted: ${f.out}` : stmt ? `From statement file ${f.source.split(":")[1]}` : `From a notice entered here (${f.source})`)}
+      <span class="mid"><b>${f.type === "call" ? "Capital call" : "Distribution"}</b><small>${f.date} · ${f.out ? `not counted, ${esc(f.out)}` : esc(f.source)}</small></span>
       <span class="amt">${f.type === "call" ? "+" : "−"}${money(f.amount)}</span></div>`;
   }).join("") || `<p class="empty">No calls or distributions between the reference date and closing.</p>`;
   $("#prBids").innerHTML = bids.map((b, i) => `<div class="tr">${i === 0 && b.implied_pct_of_adjusted_nav ? state("check", "ok", "Best bid") : state("tag", "", "Bid")}
-      <span class="mid"><b>${esc(b.bidder)}</b><small>${esc(b.pct_of_nav)}% of NAV at ${b.reference_date} · settles ${money(b.settlement_price)}</small></span>
+      <span class="mid"><b>${esc(b.bidder)}${Number(b.pct_of_nav) > 100 ? ` <span class="pill wait" data-tip="Above 100% of NAV">premium</span>` : ""}</b><small>${esc(b.pct_of_nav)}% of NAV at ${b.reference_date} · settles ${money(b.settlement_price)}</small></span>
       <span class="amt" data-tip="Implied % of adjusted NAV">${b.implied_pct_of_adjusted_nav == null ? "–" : b.implied_pct_of_adjusted_nav + "%"}</span></div>`).join("")
     || `<p class="empty">No bids yet for this interest.</p>`;
   stagger($("#prFlows")); stagger($("#prBids"));
@@ -448,6 +513,9 @@ function bidCalc() {
   const raw = $('#bidForm [name=pct]').value.trim(), m = raw.match(/^(\d{1,3})(?:\.(\d{1,4}))?$/);
   const p4 = m ? BigInt(m[1]) * 10000n + BigInt((m[2] || "").padEnd(4, "0") || "0") : null;
   const ok = prRf && p4 !== null && p4 > 0n && p4 <= 2000000n;
+  $("#bdPremium").hidden = !(ok && p4 > 1000000n);
+  $("#bidMsg").className = "msg" + (ok && p4 > 1200000n ? " warn" : "");
+  $("#bidMsg").textContent = ok && p4 > 1200000n ? "Above 120% of NAV: check the figure before saving." : "";
   if (!ok) { ["#bdPrice", "#bdSettle", "#bdExp", "#bdImp"].forEach(id => $(id).textContent = "–"); return; }
   const price = half(cents(prRf.nav_reference) * p4, 1000000n);
   const settle = price + cents(prRf.calls_since) - cents(prRf.distributions_since);
@@ -465,15 +533,20 @@ $$("#prView .chip").forEach(c => c.onclick = () => {
   $$("#prView .chip").forEach(x => x.classList.toggle("on", x === c));
   $("#prCols").dataset.v = c.dataset.v; glide($("#prView"));
 });
-$("#bidForm").onsubmit = async e => {
+$("#bidForm").onsubmit = e => {
   e.preventDefault();
   const it = prIt(), f = e.target;
-  try {
-    const b = await api("/api/bids", {method: "POST", json: {fund_name: it.fund, lp_name: it.lp, reference_date: $("#prRef").value,
-      close_date: $("#prClose").value, bidder: f.bidder.value, pct_of_nav: f.pct.value.trim()}});
-    toast(`Bid saved: settles at ${money(b.settlement_price)}, ${b.implied_pct_of_adjusted_nav ?? "–"}% of adjusted NAV.`);
-    f.reset(); renderPricing().catch(fail);
-  } catch (err) { fail(err); }
+  busy(submitter(f, e), async () => {
+    try {
+      const b = await api("/api/bids", {method: "POST", json: {fund_name: it.fund, lp_name: it.lp, reference_date: $("#prRef").value,
+        close_date: $("#prClose").value, bidder: f.bidder.value, pct_of_nav: f.pct.value.trim()}});
+      toast(`Bid saved: settles at ${money(b.settlement_price)}, ${b.implied_pct_of_adjusted_nav ?? "–"}% of adjusted NAV.`);
+      f.reset(); renderPricing().catch(fail);
+    } catch (err) {  // the error shows in the bid box, and its figures go
+      ["#bdPrice", "#bdSettle", "#bdExp", "#bdImp"].forEach(id => $(id).textContent = "–");
+      $("#bidMsg").className = "msg"; $("#bidMsg").textContent = err.message;
+    }
+  });
 };
 $("#prAdd").onclick = () => {
   const it = prIt(); if (!it) return;
@@ -484,15 +557,17 @@ $("#prAdd").onclick = () => {
       <div><label class="label" for="cfDate">Date</label><input class="field" type="date" id="cfDate" name="date" min="${after}" value="${after}" required></div>
       <div class="wide"><label class="label" for="cfAmt">Amount</label><input class="field" id="cfAmt" name="amount" inputmode="decimal" placeholder="250000.00" required></div>
       <div class="wide"><label class="label" for="cfNote">Note</label><input class="field" id="cfNote" name="note" maxlength="2000" placeholder="Notice reference"></div>
-      <div class="wide row2"><button class="btn white" type="submit">${ic("add")}Add notice</button></div></form>`);
-  $("#cfForm", body).onsubmit = async e => {
+      <p class="msg wide" id="cfMsg"></p><div class="wide row2"><button class="btn white" type="submit">${ic("add")}Add notice</button></div></form>`);
+  $("#cfForm", body).onsubmit = e => {
     e.preventDefault();
     const f = e.target;
-    try {
-      await api("/api/cashflows", {method: "POST", json: {fund_name: it.fund, lp_name: it.lp, date: f.date.value, type: f.type.value,
-        amount: f.amount.value.replace(/[,\s]/g, ""), note: f.note.value}});
-      sheet.close(); toast("Notice added."); renderPricing().catch(fail);
-    } catch (err) { fail(err); }
+    busy(submitter(f, e), async () => {
+      try {
+        await api("/api/cashflows", {method: "POST", json: {fund_name: it.fund, lp_name: it.lp, date: f.date.value, type: f.type.value,
+          amount: f.amount.value.replace(/[,\s]/g, ""), note: f.note.value}});
+        sheet.close(); toast("Notice added."); renderPricing().catch(fail);
+      } catch (err) { $("#cfMsg", body).textContent = err.message; }
+    });
   };
 };
 
@@ -501,7 +576,7 @@ const secs = s => s == null ? "–" : s < 90 ? `${Math.round(s)} s` : s < 5400 ?
 async function loadMonitoring() {
   const [m, open] = await Promise.all([api("/api/monitoring"), api("/api/exceptions?status=open")]);
   const tiles = [
-    ["Straight through", m.straight_through_rate, v => v == null ? "–" : Math.round(v * 100) + "%", `${m.straight_through} of ${m.processed} files loaded with no mapping step`],
+    ["Straight through", m.straight_through_rate, v => v == null ? "–" : Math.round(v * 100) + "%", `${m.straight_through} of ${plural(m.processed, "file")} loaded with no mapping step`],
     ["Median time", m.median_seconds, secs, "From upload to loaded, mapping included"],
     ["Files loaded", m.processed, v => String(Math.round(v)), "Statements processed for this client"],
     ["Open exceptions", open.length, v => String(Math.round(v)), "Rows waiting for a person"]];
@@ -523,7 +598,7 @@ async function loadAudit() {
   const [rows, v] = await Promise.all([api("/api/audit"), api("/api/audit/verify")]);
   $("#auChain").innerHTML = v.ok ? `<span class="pill ok" tabindex="0" data-tip="Every entry matches the hash of the one before">${ic("shield")} Chain intact</span>`
     : `<span class="pill stop" tabindex="0" data-tip="Entry ${v.broken_at} was changed, or one before it removed">${ic("warning")} Broken at ${v.broken_at}</span>`;
-  $("#auCount").textContent = `${rows.length} entries`;
+  $("#auCount").textContent = plural(rows.length, "entry", "entries");
   const list = rows.slice().reverse();
   $("#auRows").innerHTML = list.map((e, i) => `<button class="tr au-row" data-i="${i}"><span class="badge">${ic((EVENT_ICON.find(([re]) => re.test(e.type)) || [0, "list"])[1])}</span>
       <span class="mid"><b>${esc(e.type.replace(/_/g, " "))}</b><small>${esc(e.actor.replace(/^user:/, ""))}${e.payload.filename ? " · " + esc(e.payload.filename) : ""}</small></span>
@@ -560,8 +635,11 @@ async function loadWebhooks() {
     });
   });
 }
-$("#hookForm").onsubmit = async e => {
+$("#hookForm").onsubmit = e => {
   e.preventDefault();
+  busy(submitter(e.target, e), () => addHook(e));
+};
+async function addHook(e) {
   try {
     const h = await api("/api/webhooks", {method: "POST", json: {url: e.target.url.value}});
     e.target.reset();
@@ -570,21 +648,21 @@ $("#hookForm").onsubmit = async e => {
     $("#copySecret", body).onclick = () => navigator.clipboard.writeText(h.secret).then(() => toast("Copied."), () => toast("Select the secret and copy it.", false));
     loadWebhooks();
   } catch (err) { fail(err); }
-};
+}
 
 // Settings: switches flip on click, and flip back if the server says no
 async function loadSettings() {
   settings = await api("/api/settings");
   const admin = me.role === "admin";
   [["#swPause", "intake_paused"], ["#swTwo", "two_person_mapping"]].forEach(([id, k]) => {
-    const sw = $(id); sw.setAttribute("aria-checked", settings[k]); sw.disabled = !admin;
+    const sw = $(id); sw.setAttribute("aria-checked", settings[k]); setOff(sw, !admin);
     if (!admin) sw.dataset.tip = "Only an admin can change this";
   });
   $("#setSub").textContent = admin ? "For this client. Changes are logged." : "For this client. Only an admin can change them.";
   $('.tab[data-t="approvals"]').hidden = !settings.two_person_mapping;
   glide($(".nav"));
 }
-[["#swPause", "intake_paused"], ["#swTwo", "two_person_mapping"]].forEach(([id, k]) => $(id).onclick = async () => {
+[["#swPause", "intake_paused"], ["#swTwo", "two_person_mapping"]].forEach(([id, k]) => $(id).onclick = () => busy($(id), async () => {
   const sw = $(id), want = sw.getAttribute("aria-checked") !== "true";
   sw.setAttribute("aria-checked", want);
   try {
@@ -593,7 +671,7 @@ async function loadSettings() {
     toast(k === "intake_paused" ? (want ? "Intake paused: uploads are refused and webhooks held." : "Intake resumed: held webhooks are on their way.")
       : (want ? "Two people now needed for mapping changes." : "One person can change a mapping again."));
   } catch (err) { sw.setAttribute("aria-checked", !want); fail(err); }
-});
+}));
 
 // ---- phone: More holds the rest of the pages and the profile ----
 function more() {

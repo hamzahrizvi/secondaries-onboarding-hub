@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from hub.main import create_app  # noqa: E402
 
-PROFILE = "C:/Users/hrizvi/AppData/Local/Temp/cv-edge-profile"
+PROFILE = os.environ.get("HUB_EDGE_PROFILE") or os.path.join(tempfile.gettempdir(), "cv-edge-profile")
 SAMPLES = ROOT / "samples"
 FILES = [  # (file, administrator); the last one reuses the first administrator's saved mapping
     ("larchwick_fund_services_2026Q2.csv", "Larchwick Fund Services"),
@@ -153,8 +153,11 @@ def main() -> None:
                 # Pricing: an interest with Q2 and Q3 loaded, priced off the Q2 NAV and rolled forward with the Q3 flows
                 pg.click('nav .tab[data-t="pricing"]')
                 pg.wait_for_selector("section#t-pricing.on")
-                pg.select_option("#prInt", label="Quillfield Growth Partners III · Ashwell County Pension Scheme")
-                pg.select_option("#prRef", "2026-06-30")
+                pg.click("#prPick")
+                pause(1.5)
+                pg.click("#sheet button[data-k]:has-text('Quillfield Growth Partners III'):has-text('Ashwell County Pension Scheme')")
+                pg.fill("#prRef", "2026-06-30")
+                pg.dispatch_event("#prRef", "change")
                 pg.locator("#prFall", has_text="14,875,000.50").wait_for()  # the waterfall counts up to the adjusted NAV
                 pause(5)
                 pg.click("#bidForm [name=bidder]")

@@ -1,11 +1,16 @@
 """Tab links in a real browser (Edge via Playwright, the one fixed profile folder). Skipped when Playwright or
 Edge is not installed (CI), or when another Edge already has the profile open."""
+import os
+import pathlib
+import tempfile
+
+import httpx
 import pytest
 
 from conftest import live_server
 from hub.main import create_app
 
-PROFILE = "C:/Users/hrizvi/AppData/Local/Temp/cv-edge-profile"  # never another folder: each one costs ~200 MB
+PROFILE = os.environ.get("HUB_EDGE_PROFILE") or os.path.join(tempfile.gettempdir(), "cv-edge-profile")  # never another folder: each one costs ~200 MB
 sync_api = pytest.importorskip("playwright.sync_api")
 
 
@@ -95,7 +100,6 @@ def test_hash_change_while_signed_out_lands_after_sign_in(page):
 
 def test_hold_to_confirm_and_switch(page):
     """Confirm and load acts only when held (mouse or Space); a settings switch flips at once."""
-    import pathlib
     pg = page
     pg.goto(pg.base + "/")
     sign_in(pg, role="admin")
@@ -125,25 +129,9 @@ def test_hold_to_confirm_and_switch(page):
 def test_pricing_live_bid_matches_saved(page):
     """Two Larchwick quarters loaded: the waterfall shows the roll-forward, the bid readouts update while typing and
     agree to the cent with what the server stores, a notice added in the sheet moves the adjusted NAV."""
-    import pathlib
-    import httpx
     pg = page
-    pg.goto(pg.base + "/")
-    sign_in(pg)
-    cookies = {c["name"]: c["value"] for c in pg.context.cookies()}
-    with httpx.Client(base_url=pg.base, cookies=cookies) as c:
-        for q in ("2026Q2", "2026Q3"):
-            f = pathlib.Path(__file__).resolve().parent.parent / "samples" / f"larchwick_fund_services_{q}.csv"
-            j = c.post("/api/statements", files={"file": (f.name, f.read_bytes())}, data={"administrator": "Larchwick Fund Services"}).json()
-            if j["status"] == "needs_mapping":
-                j = c.post(f"/api/statements/{j['id']}/mapping", json=j["suggestion"]).json()
-            assert j["status"] == "processed", j
-    pg.click('nav .tab[data-t="pricing"]')
-    on(pg, "pricing")
-    pg.select_option("#prInt", label="Quillfield Growth Partners III · Ashwell County Pension Scheme")
-    pg.select_option("#prRef", "2026-06-30")
-    pg.fill("#prClose", "2026-12-31")
-    pg.dispatch_event("#prClose", "change")
+    two_quarters(pg)
+    pricing(pg)
     pg.locator("#prFall", has_text="14,875,000.50").wait_for()  # 14,625,000.50 + 500k - 250k
     assert pg.locator("#prFlows .tr").count() == 2
 
@@ -166,4 +154,101 @@ def test_pricing_live_bid_matches_saved(page):
     pg.locator(".toast.ok", has_text="Notice added").wait_for()
     pg.locator("#prFall", has_text="14,995,000.50").wait_for()
     assert "manual:" in pg.text_content("#prFlows")
+    assert pg.errors == []
+
+
+SAMPLE = pathlib.Path(__file__).resolve().parent.parent / "samples"
+
+
+def two_quarters(pg):
+    pg.goto(pg.base + "/")
+    sign_in(pg)
+    cookies = {c["name"]: c["value"] for c in pg.context.cookies()}
+    with httpx.Client(base_url=pg.base, cookies=cookies) as c:
+        for q in ("2026Q2", "2026Q3"):
+            f = SAMPLE / f"larchwick_fund_services_{q}.csv"
+            j = c.post("/api/statements", files={"file": (f.name, f.read_bytes())}, data={"administrator": "Larchwick Fund Services"}).json()
+            if j["status"] == "needs_mapping":
+                j = c.post(f"/api/statements/{j['id']}/mapping", json=j["suggestion"]).json()
+            assert j["status"] == "processed", j
+
+
+def pricing(pg, ref="2026-06-30", close="2026-12-31"):
+    """Open Pricing, pick the interest in the two-line picker, set both dates through the native date inputs."""
+    pg.click('nav .tab[data-t="pricing"]')
+    on(pg, "pricing")
+    pg.click("#prPick")
+    pg.click("#sheet button[data-k]:has-text('Quillfield Growth Partners III'):has-text('Ashwell County Pension Scheme')")
+    assert "Ashwell County Pension Scheme" in pg.text_content("#prPick small")  # the LP on its own line
+    for sel, v in (("#prRef", ref), ("#prClose", close)):
+        pg.fill(sel, v)
+        pg.dispatch_event(sel, "change")
+
+
+def test_double_submit_sends_one_request_and_errors_clear_the_waterfall(page):
+    pg = page
+    two_quarters(pg)
+    pricing(pg)
+    pg.locator("#prFall", has_text="14,875,000.50").wait_for()
+    posts = []
+    pg.on("request", lambda r: posts.append(r.url) if r.method == "POST" and r.url.endswith("/api/bids") else None)
+    pg.click("#prView [data-v=bid]")
+    pg.fill("#bidForm [name=bidder]", "Harbour Lane")
+    pg.fill("#bidForm [name=pct]", "92.5")
+    pg.dblclick("#bidForm button[type=submit]")
+    pg.keyboard.press("Enter")
+    pg.locator(".toast.ok", has_text="Bid saved").wait_for()
+    pg.wait_for_timeout(400)
+    assert len(posts) == 1 and pg.locator("#prBids .tr").count() == 1 and pg.locator(".toast.bad").count() == 0
+
+    pg.fill("#bidForm [name=bidder]", "Oakmere")  # a premium bid: chip in the box, warning above 120%, chip in the list
+    pg.fill("#bidForm [name=pct]", "125")
+    assert pg.is_visible("#bdPremium") and "120%" in pg.text_content("#bidMsg")
+    pg.click("#bidForm button[type=submit]")
+    pg.locator("#prBids .tr", has_text="Oakmere").wait_for()
+    assert pg.locator("#prBids .tr:has-text('Oakmere') .pill", has_text="premium").count() == 1
+    assert pg.locator("#prBids .tr:has-text('Harbour Lane') .pill").count() == 0
+
+    pg.click("#prView [data-v=roll]")  # closing before the reference date: no stale figures, the reason in place
+    pg.fill("#prClose", "2026-03-31")
+    pg.dispatch_event("#prClose", "change")
+    pg.locator("#prFall .err", has_text="The closing date is before the reference date.").wait_for()
+    assert "14,875,000.50" not in pg.text_content("#prFall") and pg.text_content("#prFlows") == ""
+    assert [e for e in pg.errors if "status of 422" not in e] == []  # the browser logs the 422s asked for above
+
+
+def test_discard_on_mapping_and_waiting_reupload(page):
+    pg = page
+    pg.goto(pg.base + "/")
+    sign_in(pg)
+    f = str(SAMPLE / "larchwick_fund_services_2026Q2.csv")
+    pg.fill("#upForm [name=administrator]", "Larchwick Fund Services")
+    pg.set_input_files("#upForm [name=file]", f)
+    pg.click("#upForm button")
+    pg.wait_for_selector("section#t-mapping.on #mapRows select")
+    pg.click('nav .tab[data-t="upload"]')  # the same file again while it waits: straight back to Mapping
+    pg.fill("#upForm [name=administrator]", "Larchwick Fund Services")
+    pg.set_input_files("#upForm [name=file]", f)
+    pg.click("#upForm button")
+    pg.locator(".toast", has_text="Already uploaded and waiting for mapping").wait_for()
+    on(pg, "mapping")
+    pg.click("#mapDrop")  # a plain click does nothing
+    pg.wait_for_timeout(500)
+    assert pg.locator(".toast", has_text="discarded").count() == 0
+    pg.hover("#mapDrop")
+    pg.mouse.down()
+    pg.wait_for_timeout(1300)
+    pg.mouse.up()
+    pg.locator(".toast.ok", has_text="discarded").wait_for()
+    pg.wait_for_selector("#mapGo[disabled]")
+    assert pg.locator(".toast").count() <= 2
+    assert pg.errors == []
+
+
+def test_read_only_upload_inputs_are_disabled(page):
+    pg = page
+    pg.goto(pg.base + "/")
+    sign_in(pg, role="read_only")
+    for sel in ("#upForm [name=administrator]", "#upForm [name=file]", "#upForm button"):
+        assert pg.is_disabled(sel), sel
     assert pg.errors == []

@@ -68,11 +68,11 @@
       <div class="body two">
         <form id="upForm" class="glass up-form">
           <label class="label" for="upAdmin">Administrator</label>
-          <input class="field" id="upAdmin" name="administrator" list="admins" required maxlength="120" placeholder="Who sent it" autocomplete="off">
+          <input class="field needs-write" id="upAdmin" name="administrator" list="admins" required maxlength="120" placeholder="Who sent it" autocomplete="off">
           <datalist id="admins"></datalist>
           <label class="label">File</label>
           <label class="drop" id="drop" data-tip=".csv or .xlsx, up to 5 MB"><i data-ic="upload"></i><b id="dropName">Choose or drop a file</b><small>.csv or .xlsx</small>
-            <input type="file" name="file" accept=".csv,.xlsx" required></label>
+            <input class="needs-write" type="file" name="file" accept=".csv,.xlsx" required></label>
           <button class="btn white full needs-write" type="submit"><i data-ic="check"></i>Check and load</button>
           <p id="upMsg" class="msg"></p>
         </form>
@@ -97,6 +97,7 @@
           <div class="scroll" id="mapRows"></div>
           <div class="map-foot">
             <p class="msg" id="mapMsg"></p>
+            <button class="btn glassy hold needs-write" id="mapDrop" type="button" data-tip="Hold to take this file out of the queue without loading it"><i></i><span><i data-ic="trash"></i>Discard</span></button>
             <button class="btn white hold needs-write" id="mapGo" type="button" data-tip="Hold to save this mapping and load the file"><i></i><span><i data-ic="check"></i>Confirm and load</span></button>
           </div>
         </div>
@@ -132,8 +133,9 @@
       <div class="head"><div class="title"><h1>Pricing</h1><p class="sub" id="prSub">NAV at a reference date, rolled forward to closing with actual cash flows only.</p></div>
         <div class="chips pr-only" id="prView"><i class="glide"></i><button class="chip on" data-v="roll">Roll-forward</button><button class="chip" data-v="bid">Bid</button></div></div>
       <div class="pr-bar">
-        <select class="field small" id="prInt" aria-label="Fund interest"></select>
-        <select class="field small" id="prRef" aria-label="Reference date" data-tip="Reference date: the quarter-end NAV the bid is a % of"></select>
+        <select class="field small" id="prInt" aria-label="Fund interest" hidden></select>
+        <button class="field small pick" id="prPick" type="button" aria-label="Fund interest" data-tip="Choose the fund interest"></button>
+        <input class="field small" type="date" id="prRef" list="prRefDates" aria-label="Reference date" data-tip="Reference date: a quarter end with a loaded statement"><datalist id="prRefDates"></datalist>
         <input class="field small" type="date" id="prClose" aria-label="Closing date" data-tip="Closing date: cash flows up to this day count">
       </div>
       <div class="body pr-cols" id="prCols" data-v="roll">
@@ -152,6 +154,7 @@
               <div><span class="micro">Total exposure</span><b id="bdExp" data-tip="Settlement price + unfunded at close">–</b></div>
               <div><span class="micro">Implied % of adj. NAV</span><b id="bdImp" data-tip="Settlement price / adjusted NAV: compares bids on different reference dates">–</b></div>
             </div>
+            <p class="msg" id="bidMsg"></p><span class="pill wait" id="bdPremium" data-tip="Above 100% of NAV" hidden>premium</span>
             <button class="btn white small full needs-write" type="submit"><i data-ic="check"></i>Save bid</button>
           </form>
           <div class="glass fill"><h2>Bids, best first</h2><div class="scroll" id="prBids"></div></div>
