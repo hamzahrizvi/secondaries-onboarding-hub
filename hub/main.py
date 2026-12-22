@@ -13,6 +13,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import sys
 import statistics
 import threading
 import time
@@ -41,7 +42,7 @@ from .oidc import OIDC
 
 log = logging.getLogger("hub")
 MAX_BYTES = 5 * 1024 * 1024
-MAX_UNZIPPED = 50 * 1024 * 1024  # an .xlsx is a zip: the sum of its members' declared sizes
+MAX_UNZIPPED = 5 * 1024 * 1024  # a capital account statement is a few hundred rows; an .xlsx is a zip: the sum of its members' declared sizes
 MAX_WEBHOOKS = 5
 MAX_IN_FLIGHT = 5  # webhook sends queued or running per tenant; more are skipped and audited
 WEBHOOK_DEADLINE = 5.0  # seconds of wall clock per send, headers included
@@ -97,11 +98,12 @@ CREATE TABLE IF NOT EXISTS bids (
   body_json TEXT NOT NULL, implied TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS held_hooks (
   id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, actor TEXT NOT NULL, statement_id INTEGER NOT NULL,
-  body BLOB NOT NULL, request_id TEXT);
+  body BLOB NOT NULL, request_id TEXT, webhook_id INTEGER);
 """
 # Columns added after WO-1: added to an older database on start.
 MIGRATIONS = ["ALTER TABLE audit ADD COLUMN request_id TEXT", "ALTER TABLE statements ADD COLUMN pending_json TEXT",
-              "ALTER TABLE statements ADD COLUMN pending_by TEXT"]
+              "ALTER TABLE statements ADD COLUMN pending_by TEXT", "ALTER TABLE statements ADD COLUMN pending_by_id TEXT",
+              "ALTER TABLE held_hooks ADD COLUMN webhook_id INTEGER"]
 
 
 def read_env(path: Path) -> dict:
@@ -263,7 +265,7 @@ def who(request: Request) -> dict:
     Handlers list this (or writer/admin) before DB: it may take the lock itself to audit the sign-out."""
     s = request.session
     u = s.get("who")
-    if not u:
+    if not u or not s.get("uid"):  # a session from before account ids: sign in again
         raise HTTPException(401, "Not signed in.")
     t = time.time()
     why = "idle" if t - s.get("seen", t) > IDLE_SECONDS else "max_age" if t - s.get("t0", t) > MAX_SESSION_SECONDS else None
@@ -274,11 +276,14 @@ def who(request: Request) -> dict:
         raise HTTPException(401, "Signed out after 30 minutes without activity." if why == "idle"
                             else "Signed out: sessions last 8 hours.")
     s["seen"] = int(t)
-    return u
+    return u | {"uid": s["uid"]}
 
 
-def sign_in(request: Request, u: dict) -> None:
+def sign_in(request: Request, u: dict, uid: str) -> None:
+    """uid is the stable account id (OIDC issuer and sub; dev login the name trimmed and casefolded). Approvals
+    compare it, never the display name."""
     request.session["who"] = u
+    request.session["uid"] = uid
     request.session["t0"] = request.session["seen"] = int(time.time())
 
 
@@ -321,7 +326,7 @@ def statement_view(r) -> dict:
         out |= {"headers": json.loads(r["headers_json"]), "sample_rows": json.loads(r["sample_json"]),
                 "suggestion": json.loads(r["suggestion_json"] or "null")}
     if r["status"] == "awaiting_approval":
-        out["pending"] = json.loads(r["pending_json"]) | {"submitted_by": r["pending_by"]}
+        out["pending"] = json.loads(r["pending_json"]) | {"submitted_by": r["pending_by"], "submitted_by_id": r["pending_by_id"]}
     return out
 
 
@@ -432,15 +437,24 @@ def mapping_problem(mapping: dict, headers: list[str], date_format: str) -> str 
     return None
 
 
-def process(con, st, mapping: dict, date_format: str, dec: str) -> tuple[int, int]:
-    """Check every row; clean rows become positions, the rest exceptions. Returns (positions, exceptions)."""
-    headers, rows = ingest.read_table(st["content"], st["filename"])
+def check(rows: list, mapping: dict, date_format: str, dec: str) -> list:
+    """Row checks need no database, so they run before the app lock is taken: [(row, cells, values, problems)]."""
+    return [(n, cells, *ingest.check_row(cells, mapping, date_format, dec)) for n, cells in rows]
+
+
+def stored_rows(st) -> list:
+    """The statement's rows, parsed again from the stored file. Call it outside the app lock."""
+    return ingest.read_table(st["content"], st["filename"])[1]
+
+
+def process(con, st, checked: list) -> tuple[int, int]:
+    """Under the lock: the duplicate rule against loaded positions, then the inserts. Returns (positions, exceptions)."""
     key = lambda f, l, d: (" ".join(f.split()).casefold(), " ".join(l.split()).casefold(), d)
     loaded = {key(r["fund_name"], r["lp_name"], r["as_of_date"])
               for r in con.execute("SELECT fund_name, lp_name, as_of_date FROM positions WHERE tenant = ?", (st["tenant"],))}
-    seen, npos, nexc = set(), 0, 0
-    for n, cells in rows:
-        v, problems = ingest.check_row(cells, mapping, date_format, dec)
+    seen, pos, exc = set(), [], []
+    cols = ["fund_name", "lp_name", "as_of_date", "currency", *ingest.MONEY]
+    for n, cells, v, problems in checked:
         if all(f in v for f in ("fund_name", "lp_name", "as_of_date")):
             k = key(v["fund_name"], v["lp_name"], v["as_of_date"].isoformat())
             if k in seen or k in loaded:
@@ -448,14 +462,12 @@ def process(con, st, mapping: dict, date_format: str, dec: str) -> tuple[int, in
                                  else "Same fund, LP and date are already loaded from another statement."))
             seen.add(k)
         if problems:
-            con.execute("INSERT INTO exceptions (tenant, statement_id, row_number, problems_json, raw_json) VALUES (?,?,?,?,?)",
-                        (st["tenant"], st["id"], n, json.dumps(problems), json.dumps({h: ingest.text(c) for h, c in cells.items()})))
-            nexc += 1
+            exc.append((st["tenant"], st["id"], n, json.dumps(problems), json.dumps({h: ingest.text(c) for h, c in cells.items()})))
         else:
-            cols = ["fund_name", "lp_name", "as_of_date", "currency", *ingest.MONEY]
-            con.execute(f"INSERT INTO positions (tenant, statement_id, {', '.join(cols)}) VALUES (?,?{',?' * len(cols)})",
-                        (st["tenant"], st["id"], *[v[c].isoformat() if c == "as_of_date" else str(v[c]) for c in cols]))
-            npos += 1
+            pos.append((st["tenant"], st["id"], *[v[c].isoformat() if c == "as_of_date" else str(v[c]) for c in cols]))
+    con.executemany("INSERT INTO exceptions (tenant, statement_id, row_number, problems_json, raw_json) VALUES (?,?,?,?,?)", exc)
+    con.executemany(f"INSERT INTO positions (tenant, statement_id, {', '.join(cols)}) VALUES (?,?{',?' * len(cols)})", pos)
+    npos, nexc = len(pos), len(exc)
     con.execute("UPDATE statements SET status = 'processed', positions = ?, exceptions = ? WHERE id = ?",
                 (npos, nexc, st["id"]))
     return npos, nexc
@@ -474,9 +486,35 @@ def _send(app, tenant: str, who_: str, statement_id: int, body: bytes, wid: int,
             audit.log(con, tenant, who_, "webhook_sent" if ok else "webhook_failed",
                       {"webhook_id": wid, "url": origin(url), "statement_id": statement_id}, rid)
     finally:
-        with app.state.hooks_cv:
-            app.state.in_flight[tenant] -= 1
-            app.state.hooks_cv.notify_all()
+        with tx(app) as con:  # free this slot and hand it straight to a held event, if one is waiting
+            send_held(app, con, tenant, freed=1)
+
+
+def _submit(app, tenant: str, who_: str, statement_id: int, body: bytes, wid: int, url: str, secret: str, rid) -> None:
+    fut = _webhook_pool.submit(_send, app, tenant, who_, statement_id, body, wid, url, secret, rid)
+    app.state.futures.add(fut)
+    fut.add_done_callback(app.state.futures.discard)
+
+
+def send_held(app, con, tenant: str, freed: int = 0) -> None:
+    """Frees `freed` send slots, then fills the free slots with held events, oldest first (lock held). A held event
+    is never skipped for the cap: it waits for room. One whose webhook was deleted goes with it."""
+    try:
+        held = [] if settings_of(con, tenant)["intake_paused"] else con.execute(
+            "SELECT h.*, w.url, w.secret FROM held_hooks h JOIN webhooks w ON w.id = h.webhook_id AND w.tenant = h.tenant "
+            "WHERE h.tenant = ? ORDER BY h.id", (tenant,)).fetchall()
+    except sqlite3.Error:  # database closed at shutdown: still free the slot
+        held = []
+    with app.state.hooks_cv:  # free and refill in one step, so wait_webhooks never sees a gap
+        busy = app.state.in_flight.get(tenant, 0) - freed
+        go = held[:max(0, MAX_IN_FLIGHT - busy)]
+        app.state.in_flight[tenant] = busy + len(go)
+        app.state.hooks_cv.notify_all()
+    for h in go:
+        con.execute("DELETE FROM held_hooks WHERE id = ?", (h["id"],))
+        _submit(app, tenant, h["actor"], h["statement_id"], h["body"], h["webhook_id"], h["url"], h["secret"], h["request_id"])
+    if go:
+        con.commit()
 
 
 def deliver(app, con, tenant: str, who_: str, statement_id: int, body: bytes, rid=None) -> None:
@@ -490,9 +528,7 @@ def deliver(app, con, tenant: str, who_: str, statement_id: int, body: bytes, ri
             audit.log(con, tenant, who_, "webhook_skipped", {"webhook_id": w["id"], "url": origin(w["url"]),
                       "statement_id": statement_id, "reason": f"{MAX_IN_FLIGHT} sends already in flight"}, rid)
             continue
-        fut = _webhook_pool.submit(_send, app, tenant, who_, statement_id, body, w["id"], w["url"], w["secret"], rid)
-        app.state.futures.add(fut)
-        fut.add_done_callback(app.state.futures.discard)
+        _submit(app, tenant, who_, statement_id, body, w["id"], w["url"], w["secret"], rid)
 
 
 def wait_webhooks(app, timeout: float = 10) -> bool:
@@ -501,17 +537,18 @@ def wait_webhooks(app, timeout: float = 10) -> bool:
         return app.state.hooks_cv.wait_for(lambda: not any(app.state.in_flight.values()), timeout)
 
 
-def processed(request: Request, con, u: dict, st, mapping: dict, date_format: str, dec: str, how: str) -> dict:
-    npos, nexc = process(con, st, mapping, date_format, dec)
+def processed(request: Request, con, u: dict, st, checked: list, how: str) -> dict:
+    npos, nexc = process(con, st, checked)
     audit.log(con, u["tenant"], actor(u), "statement_processed",
               {"statement_id": st["id"], "positions": npos, "exceptions": nexc, "mapping": how})
     body = json.dumps({"event": "statement.processed", "statement_id": st["id"], "tenant": u["tenant"],
                        "positions": npos, "exceptions": nexc}, separators=(",", ":")).encode()
-    if con.execute("SELECT 1 FROM webhooks WHERE tenant = ? LIMIT 1", (u["tenant"],)).fetchone():
-        if settings_of(con, u["tenant"])["intake_paused"]:  # held until intake resumes
-            con.execute("INSERT INTO held_hooks (tenant, actor, statement_id, body, request_id) VALUES (?,?,?,?,?)",
-                        (u["tenant"], actor(u), st["id"], body, audit.request_id.get()))
-            audit.log(con, u["tenant"], actor(u), "webhook_held", {"statement_id": st["id"]})
+    hooks = [w["id"] for w in con.execute("SELECT id FROM webhooks WHERE tenant = ? ORDER BY id", (u["tenant"],))]
+    if hooks:
+        if settings_of(con, u["tenant"])["intake_paused"]:  # held until intake resumes, for the hooks there now
+            con.executemany("INSERT INTO held_hooks (tenant, actor, statement_id, body, request_id, webhook_id) VALUES (?,?,?,?,?,?)",
+                            [(u["tenant"], actor(u), st["id"], body, audit.request_id.get(), w) for w in hooks])
+            audit.log(con, u["tenant"], actor(u), "webhook_held", {"statement_id": st["id"], "webhook_ids": hooks})
         else:
             deliver(request.app, con, u["tenant"], actor(u), st["id"], body, audit.request_id.get())
     return {"id": st["id"], "status": "processed", "positions": npos, "exceptions": nexc, "duplicate_file": False}
@@ -526,6 +563,10 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     dev login is on (the served module-level app sets it; otherwise a random per-process key is used).
     env: where settings are read from (default os.environ; the served app adds the repo's .env underneath)."""
     env = os.environ if env is None else env
+    # Parsing a file is CPU work on a request thread; with the default 5 ms GIL switch interval another client's GET
+    # waited 0.3 s behind it, at 0.5 ms it waits under 10 ms. Process-wide.
+    # ponytail: parse in a worker process instead if uploads get large or frequent
+    sys.setswitchinterval(0.0005)
     if allow_private_webhooks is None:
         allow_private_webhooks = env.get("HUB_ALLOW_PRIVATE_WEBHOOKS") == "1"
     oidc_env = [env.get(k) for k in ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET")]
@@ -545,7 +586,9 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         for f in list(_app.state.futures):  # sends that never started; running ones end by their deadline
             f.cancel()
 
-    app = FastAPI(title="Secondaries Onboarding Hub", lifespan=lifespan)
+    # API docs only with dev login: production serves none, so its CSP never needs the docs exception.
+    app = FastAPI(title="Secondaries Onboarding Hub", lifespan=lifespan, docs_url="/docs" if dev_login else None,
+                  redoc_url="/redoc" if dev_login else None, openapi_url="/openapi.json" if dev_login else None)
     # Secure cookie always, except with dev login (plain http on localhost) unless HUB_HTTPS_ONLY=1 asks for it.
     app.add_middleware(SessionMiddleware, secret_key=session_secret or secrets.token_hex(32), same_site="lax",
                        https_only=not dev_login or env.get("HUB_HTTPS_ONLY") == "1", max_age=MAX_SESSION_SECONDS)
@@ -565,7 +608,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         finally:
             audit.request_id.reset(token)
         resp.headers["X-Request-ID"] = rid
-        resp.headers["Content-Security-Policy"] = DOCS_CSP if request.url.path in ("/docs", "/redoc") else CSP
+        resp.headers["Content-Security-Policy"] = DOCS_CSP if dev_login and request.url.path in ("/docs", "/redoc") else CSP
         resp.headers.update(HEADERS)
         return resp
 
@@ -608,7 +651,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     if dev_login:
         @app.post("/auth/dev-login")
         def dev_login_route(body: DevLogin, request: Request, con=DB):
-            sign_in(request, body.model_dump())
+            sign_in(request, body.model_dump(), "dev:" + body.user.strip().casefold())
             audit.log(con, body.tenant, actor(body.model_dump()), "login", {"method": "dev", "role": body.role})
             return body.model_dump()
 
@@ -624,14 +667,15 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             except (ValueError, KeyError, httpx.HTTPError) as e:
                 log.warning("SSO sign-in refused: %s", e)
                 raise HTTPException(401, "Sign-in failed.") from None
-            sign_in(request, u)
+            uid = u.pop("uid")
+            sign_in(request, u, uid)
             with tx(request.app) as con:
                 audit.log(con, u["tenant"], actor(u), "login", {"method": "oidc", "role": u["role"]})
             return RedirectResponse("/", status_code=303)
 
     @app.get("/auth/me")
     def me(u: dict = Depends(who)):
-        return u
+        return {k: u[k] for k in ("user", "tenant", "role")}
 
     @app.post("/auth/logout")
     def logout(request: Request, con=DB):
@@ -679,12 +723,18 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             except (zipfile.BadZipFile, ValueError):
                 reject(422, "The .xlsx file is damaged (not a valid zip).")
             if unzipped > MAX_UNZIPPED:
-                reject(413, "The .xlsx file unpacks to more than 50 MB.")
+                reject(413, "The .xlsx file unpacks to more than 5 MB. A capital account statement is a few hundred rows.")
         try:
             headers, rows = ingest.read_table(data, name)
         except ValueError as e:
             reject(422, str(e))
         sample = [cells for _, cells in rows[:3]]
+        with tx(app_) as con:
+            saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()
+        if saved and set(json.loads(saved["mapping_json"])) <= set(headers):  # loads straight away: check rows now
+            checked = check(rows, json.loads(saved["mapping_json"]), saved["date_format"], saved["decimal"])
+        else:
+            saved = None
         with tx(app_) as con:
             if dup := con.execute("SELECT * FROM statements WHERE tenant = ? AND sha256 = ?", (u["tenant"], sha)).fetchone():
                 audit.log(con, u["tenant"], actor(u), "duplicate_file", {"statement_id": dup["id"], "filename": name, "sha256": sha})
@@ -696,10 +746,9 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             st = con.execute("SELECT * FROM statements WHERE id = ?", (cur.lastrowid,)).fetchone()
             audit.log(con, u["tenant"], actor(u), "upload",
                       {"statement_id": st["id"], "filename": name, "administrator": adm, "sha256": sha, "rows": len(rows)})
-            saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()
-            if saved and set(json.loads(saved["mapping_json"])) <= set(headers):
-                res = processed(request, con, u, st, json.loads(saved["mapping_json"]), saved["date_format"], saved["decimal"], "saved")
-                return JSONResponse(res, status_code=201)
+            same = lambda m: m and [m[k] for k in ("mapping_json", "date_format", "decimal")] == [saved[k] for k in ("mapping_json", "date_format", "decimal")]
+            if saved and same(con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()):
+                return JSONResponse(processed(request, con, u, st, checked, "saved"), status_code=201)
         suggestion = None
         if app_.state.llm:
             try:
@@ -722,57 +771,87 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     def get_statement(sid: str, u: dict = Depends(who), con=DB):
         return statement_view(owned(con, "statements", sid, u["tenant"]))
 
-    @app.post("/api/statements/{sid}/mapping")
-    def confirm_mapping(sid: str, body: MappingIn, request: Request, u: dict = Depends(writer), con=DB):
+    def open_for_mapping(con, sid: str, u: dict):
         st = owned(con, "statements", sid, u["tenant"])
+        not_paused(con, u)
         if st["status"] == "awaiting_approval":
             raise HTTPException(409, "A changed mapping for this statement is waiting for a second person.")
         if st["status"] != "needs_mapping":
             raise HTTPException(409, "This statement is already processed.")
+        return st
+
+    def not_paused(con, u: dict):
+        if settings_of(con, u["tenant"])["intake_paused"]:
+            raise HTTPException(423, "Intake is paused for this client. An admin can resume it in Settings.")
+
+    @app.post("/api/statements/{sid}/mapping")
+    def confirm_mapping(sid: str, body: MappingIn, request: Request, u: dict = Depends(writer)):
+        with tx(request.app) as con:
+            st = open_for_mapping(con, sid, u)
         if problem := mapping_problem(body.mapping, json.loads(st["headers_json"]), body.date_format):
             raise HTTPException(422, problem)
         mapping = {h: t for h, t in body.mapping.items() if t}
         new = {"mapping": mapping, "date_format": body.date_format, "decimal": body.decimal}
+        checked = check(stored_rows(st), mapping, body.date_format, body.decimal)  # outside the lock
+        with tx(request.app) as con:
+            st = open_for_mapping(con, sid, u)  # again: it may have changed meanwhile
+            return confirm_locked(request, con, u, st, mapping, new, checked)
+
+    def confirm_locked(request, con, u, st, mapping, new, checked):
         saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?",
                             (u["tenant"], st["administrator"].casefold())).fetchone()
-        if saved and settings_of(con, u["tenant"])["two_person_mapping"] and new != {
-                "mapping": json.loads(saved["mapping_json"]), "date_format": saved["date_format"], "decimal": saved["decimal"]}:
-            con.execute("UPDATE statements SET status = 'awaiting_approval', pending_json = ?, pending_by = ? WHERE id = ?",
-                        (json.dumps(new), u["user"], st["id"]))
+        same = saved is not None and new == {"mapping": json.loads(saved["mapping_json"]), "date_format": saved["date_format"],
+                                             "decimal": saved["decimal"]}
+        # With two-person on, any mapping that is not exactly the saved one waits, a new administrator's first included.
+        if settings_of(con, u["tenant"])["two_person_mapping"] and not same:
+            con.execute("UPDATE statements SET status = 'awaiting_approval', pending_json = ?, pending_by = ?, pending_by_id = ? "
+                        "WHERE id = ?", (json.dumps(new), u["user"], u["uid"], st["id"]))
             audit.log(con, u["tenant"], actor(u), "mapping_submitted",
-                      {"statement_id": st["id"], "administrator": st["administrator"], "submitted_by": u["user"]} | new)
+                      {"statement_id": st["id"], "administrator": st["administrator"], "submitted_by": u["user"],
+                       "submitted_by_id": u["uid"], "first_mapping": saved is None} | new)
             return {"id": st["id"], "status": "awaiting_approval", "positions": 0, "exceptions": 0, "duplicate_file": False}
         con.execute("INSERT OR REPLACE INTO mappings VALUES (?,?,?,?,?,?,?)", (u["tenant"], st["administrator"].casefold(),
-                    json.dumps(mapping), body.date_format, body.decimal, u["user"], now()))
+                    json.dumps(mapping), new["date_format"], new["decimal"], u["user"], now()))
         audit.log(con, u["tenant"], actor(u), "mapping_confirmed", {"statement_id": st["id"], "administrator": st["administrator"],
-                  "mapping": mapping, "date_format": body.date_format, "decimal": body.decimal})
-        return processed(request, con, u, st, mapping, body.date_format, body.decimal, "confirmed")
+                  "mapping": mapping, "date_format": new["date_format"], "decimal": new["decimal"]})
+        return processed(request, con, u, st, checked, "confirmed")
 
-    def waiting(con, sid: str, u: dict):
+    def waiting(con, sid: str, u: dict, loads: bool):
         st = owned(con, "statements", sid, u["tenant"])
+        if loads:
+            not_paused(con, u)
         if st["status"] != "awaiting_approval":
             raise HTTPException(409, "This statement is not waiting for approval.")
-        if st["pending_by"] == u["user"]:
+        # accounts, not display names; a row from before account ids falls back to the name
+        if st["pending_by_id"] == u["uid"] or (st["pending_by_id"] is None and st["pending_by"] == u["user"]):
             raise HTTPException(403, "A second person has to decide on a mapping you changed.")
         return st, json.loads(st["pending_json"])
 
     @app.post("/api/statements/{sid}/approve")
-    def approve_mapping(sid: str, body: NoteIn, request: Request, u: dict = Depends(writer), con=DB):
-        st, p = waiting(con, sid, u)
-        con.execute("INSERT OR REPLACE INTO mappings VALUES (?,?,?,?,?,?,?)", (u["tenant"], st["administrator"].casefold(),
-                    json.dumps(p["mapping"]), p["date_format"], p["decimal"], st["pending_by"], now()))
-        con.execute("UPDATE statements SET pending_json = NULL, pending_by = NULL WHERE id = ?", (st["id"],))
-        audit.log(con, u["tenant"], actor(u), "mapping_approved", {"statement_id": st["id"], "administrator": st["administrator"],
-                  "submitted_by": st["pending_by"], "approved_by": u["user"], "note": body.note} | p)
-        return processed(request, con, u, st, p["mapping"], p["date_format"], p["decimal"], "approved")
+    def approve_mapping(sid: str, body: NoteIn, request: Request, u: dict = Depends(writer)):
+        with tx(request.app) as con:
+            st, p = waiting(con, sid, u, loads=True)
+        checked = check(stored_rows(st), p["mapping"], p["date_format"], p["decimal"])  # outside the lock
+        with tx(request.app) as con:
+            st, p2 = waiting(con, sid, u, loads=True)
+            if p2 != p:
+                raise HTTPException(409, "The waiting mapping changed; open it again.")
+            con.execute("INSERT OR REPLACE INTO mappings VALUES (?,?,?,?,?,?,?)", (u["tenant"], st["administrator"].casefold(),
+                        json.dumps(p["mapping"]), p["date_format"], p["decimal"], st["pending_by"], now()))
+            con.execute("UPDATE statements SET pending_json = NULL, pending_by = NULL, pending_by_id = NULL WHERE id = ?", (st["id"],))
+            audit.log(con, u["tenant"], actor(u), "mapping_approved", {"statement_id": st["id"], "administrator": st["administrator"],
+                      "submitted_by": st["pending_by"], "submitted_by_id": st["pending_by_id"], "approved_by": u["user"],
+                      "approved_by_id": u["uid"], "note": body.note} | p)
+            return processed(request, con, u, st, checked, "approved")
 
     @app.post("/api/statements/{sid}/reject")
     def reject_mapping(sid: str, body: ResolveIn, u: dict = Depends(writer), con=DB):
-        st, p = waiting(con, sid, u)
-        con.execute("UPDATE statements SET status = 'needs_mapping', pending_json = NULL, pending_by = NULL WHERE id = ?",
-                    (st["id"],))
+        st, p = waiting(con, sid, u, loads=False)
+        con.execute("UPDATE statements SET status = 'needs_mapping', pending_json = NULL, pending_by = NULL, pending_by_id = NULL "
+                    "WHERE id = ?", (st["id"],))
         audit.log(con, u["tenant"], actor(u), "mapping_rejected", {"statement_id": st["id"], "administrator": st["administrator"],
-                  "submitted_by": st["pending_by"], "rejected_by": u["user"], "note": body.note})
+                  "submitted_by": st["pending_by"], "submitted_by_id": st["pending_by_id"], "rejected_by": u["user"],
+                  "rejected_by_id": u["uid"], "note": body.note})
         return statement_view(con.execute("SELECT * FROM statements WHERE id = ?", (st["id"],)).fetchone())
 
     # ---- settings ----
@@ -791,11 +870,8 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         if new["two_person_mapping"] != old["two_person_mapping"]:
             audit.log(con, u["tenant"], actor(u), "two_person_mapping_on" if new["two_person_mapping"] else "two_person_mapping_off", {})
         con.commit()
-        if old["intake_paused"] and not new["intake_paused"]:  # send what was held while paused
-            for h in con.execute("SELECT * FROM held_hooks WHERE tenant = ? ORDER BY id", (u["tenant"],)).fetchall():
-                con.execute("DELETE FROM held_hooks WHERE id = ?", (h["id"],))
-                deliver(request.app, con, u["tenant"], h["actor"], h["statement_id"], h["body"], h["request_id"])
-            con.commit()
+        if old["intake_paused"] and not new["intake_paused"]:  # send what was held while paused, as room allows
+            send_held(request.app, con, u["tenant"])
         return new
 
     # ---- read API ----
@@ -859,7 +935,9 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     def delete_webhook(wid: str, u: dict = Depends(admin), con=DB):
         w = owned(con, "webhooks", wid, u["tenant"])
         con.execute("DELETE FROM webhooks WHERE id = ?", (w["id"],))
-        audit.log(con, u["tenant"], actor(u), "webhook_deleted", {"webhook_id": w["id"], "url": origin(w["url"])})
+        dropped = con.execute("DELETE FROM held_hooks WHERE webhook_id = ? AND tenant = ?", (w["id"], u["tenant"])).rowcount
+        audit.log(con, u["tenant"], actor(u), "webhook_deleted", {"webhook_id": w["id"], "url": origin(w["url"])}
+                  | ({"held_events_dropped": dropped} if dropped else {}))
         return Response(status_code=204)
 
     # ---- audit ----

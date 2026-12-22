@@ -84,7 +84,7 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `GET /api/schema` | any | target fields |
 | `POST /api/statements` | admin, analyst | upload (multipart `file`, `administrator`) |
 | `GET /api/statements`, `GET /api/statements/{id}` | any | files, newest first |
-| `POST /api/statements/{id}/mapping` | admin, analyst | confirm mapping, save it, process (or `awaiting_approval` if two-person is on and it changed) |
+| `POST /api/statements/{id}/mapping` | admin, analyst | confirm mapping, save it, process (or `awaiting_approval` if two-person is on and it is not exactly the saved mapping, a first mapping included) |
 | `POST /api/statements/{id}/approve`, `/reject` | admin, analyst, not the one who changed it | `{"note"}` (needed to reject) |
 | `GET /api/settings`, `PUT /api/settings` | any to read, admin to change | `{"intake_paused", "two_person_mapping"}` |
 | `GET /api/positions?fund=` | any | clean rows |
@@ -99,8 +99,11 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `POST /api/cashflows`, `GET /api/cashflows?fund=&lp=` | admin, analyst to add | call or distribution notices dated after the latest statement |
 | `POST /api/bids`, `GET /api/bids?fund=&lp=` | admin, analyst to add | bid as % of NAV: price at reference, settlement price, total exposure, implied % of adjusted NAV; listed best first |
 
-Every response carries `X-Request-ID`; errors are `{"detail", "request_id"}`. Uploads answer 423 while intake is
-paused, and an .xlsx that unpacks to more than 50 MB answers 413.
+Every response carries `X-Request-ID`; errors are `{"detail", "request_id"}`. Uploads, mapping confirms and
+approvals answer 423 while intake is paused, and an .xlsx that unpacks to more than 5 MB answers 413.
+
+API docs (`/docs`, `/redoc`, `/openapi.json`) are served only with dev sign-in (`HUB_DEV_LOGIN=1`); a
+production deployment has none.
 
 Another client's object always answers 404.
 
@@ -133,7 +136,8 @@ See `docs/sso_setup.md` for Microsoft Entra ID and Auth0.
 ```
 
 Starts the hub on a fresh temporary database, signs in, uploads the four samples (three mappings confirmed,
-the Larchwick Q3 file loads straight away), then Portfolio, Exceptions (one resolved), Audit and `/docs`.
+the Larchwick Q3 file loads straight away), then Portfolio, Exceptions (one resolved), Pricing (a bid on Larchwick Q2 rolled to Q3), Audit and `/docs`
+(there because the demo runs with dev sign-in).
 Needs Edge and ffmpeg on PATH; uses the fixed Edge profile folder `C:/Users/hrizvi/AppData/Local/Temp/cv-edge-profile`
 (close any other Edge using it first). `--headed` to watch, `--speed 0.1` for a quick check run.
 

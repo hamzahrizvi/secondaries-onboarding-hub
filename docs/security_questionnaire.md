@@ -18,17 +18,26 @@ Short answers to what a bank's vendor review usually asks, for this version of t
    answers 404. Tests cover this. It is one shared database, not one per client.
 6. **What roles exist?** admin, analyst, read_only. read_only can only read; only admin manages webhooks,
    settings and the audit export. Two controls an admin can switch on per client (both off by default):
-   *two people for mapping changes*, where a mapping that differs from the administrator's saved one waits as
-   `awaiting_approval` until a different user approves or rejects it (both names go in the audit log; a first
-   mapping for a new administrator still needs one person), and *pause intake*, where uploads answer 423 and
-   webhooks are held, then sent when intake resumes.
+   *two people for mapping changes*, where every mapping confirm waits as `awaiting_approval` until a different
+   account approves or rejects it, except a confirm identical to the administrator's saved mapping. That
+   includes the first mapping for a new administrator, so renaming the administrator is no way round it.
+   "Different" compares account ids, not display names: the OIDC issuer and `sub`, or for dev sign-in the name
+   trimmed and lower-cased. The audit entry has both names and both ids. An admin can switch two-person
+   approval off at any time; the switch is audited (`two_person_mapping_off`) but takes effect at once, so this
+   control guards against an analyst, not against an admin. *Pause intake* stops loading: uploads, mapping
+   confirms and approvals answer 423 (rejecting a waiting mapping still works). A file whose upload passed
+   the pause check just before the pause can still load; its webhook events are held, each for the webhooks
+   that existed at that moment, and sent when intake resumes. A held event is never skipped for the five-send
+   limit: it waits until a send finishes.
 7. **Is data encrypted at rest?** No. SQLite is a plain file. Disk encryption of the host is the only cover today.
 8. **Is data encrypted in transit?** Only if it is deployed behind TLS; the app itself serves plain HTTP.
    Set `HUB_HTTPS_ONLY=1` so the session cookie is only sent over https. Every response carries
    `Content-Security-Policy` (scripts and styles from the app itself only, no inline script or style, no
    framing), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a
-   `Permissions-Policy` that turns off camera, microphone and geolocation. `/docs` gets a looser policy because
-   Swagger UI loads from jsDelivr and runs one inline script. No HSTS header: set it at the TLS proxy.
+   `Permissions-Policy` that turns off camera, microphone and geolocation. The API docs (`/docs`, `/redoc`,
+   `/openapi.json`) exist only with dev sign-in, where `/docs` gets a looser policy because Swagger UI loads
+   from jsDelivr and runs one inline script; a production deployment serves no docs and has no CSP exception.
+   No HSTS header: set it at the TLS proxy.
 9. **What data is stored?** Uploaded statement files (kept in full), parsed positions, exceptions with raw
    cells, mappings, webhook URLs and secrets, and the audit log. Fund and LP names and amounts; no personal
    data beyond user names from the IdP.
@@ -64,9 +73,11 @@ Short answers to what a bank's vendor review usually asks, for this version of t
 14. **How are uploads handled?** .csv and .xlsx only, 5 MB cap, read with the stdlib csv module and openpyxl in
     read-only mode (no macros run). A spreadsheet's own size declaration is ignored; at most 200 columns and
     50,000 rows are read, and anything over that, an unreadable file or an oversized CSV field is refused with
-    422. Before an .xlsx is opened, the sizes its zip members declare are added up: over 50 MB unpacked is
-    refused with 413 (Python's zip reader never inflates a member past its declared size), and a damaged zip
-    with 422. Every refused upload (413, 415, 422, and 423 while intake is paused) is written to the audit log. The 5 MB check happens after the
+    422. Before an .xlsx is opened, the sizes its zip members declare are added up: over 5 MB unpacked is
+    refused with 413 (a capital account statement is a few hundred rows; Python's zip reader never inflates a
+    member past its declared size), and a damaged zip with 422. A file near that limit parses in under a
+    second. Files are parsed and their rows checked before the database lock is taken, never under it, so
+    another client's requests are not held up by someone else's upload, confirm or approval. Every refused upload (413, 415, 422, and 423 while intake is paused) is written to the audit log. The 5 MB check happens after the
     upload is received, so a request size limit at the proxy is still needed.
 15. **Is input validated?** Mapping bodies, webhook URLs, notes and sign-in fields are validated; SQL is
     parametrised everywhere; the UI escapes all file content before display.
@@ -79,7 +90,8 @@ Short answers to what a bank's vendor review usually asks, for this version of t
 18. **Logging and monitoring?** Application logs to stdout; no alerting or SIEM feed. Every response has an
     `X-Request-ID` (a well-formed one sent by the caller is kept, otherwise one is made), error bodies carry it
     as `request_id`, and so does every audit entry written during that request, so a support call can be traced
-    from the screen to the log. A Monitoring page shows the straight-through rate, median time from upload to
+    from the screen to the log. Because a client can choose its own request id, ids are for correlation only,
+    not proof of anything: two requests can share one. A Monitoring page shows the straight-through rate, median time from upload to
     loaded, exceptions per administrator and which rules fired.
 19. **Data retention and deletion?** Nothing is deleted automatically and there is no per-client delete yet.
 20. **Dependencies?** FastAPI, uvicorn, httpx, openpyxl, python-multipart, itsdangerous, pinned in

@@ -9,7 +9,7 @@ flowchart LR
         A --> UP[Upload<br/>pause check, zip size, sha256 dedupe]
         UP --> SUG[Mapping suggestion<br/>synonyms + difflib, or LLM]
         SUG --> MAP[Confirmed mapping<br/>saved per tenant + administrator]
-        MAP -- changed, two-person on --> APR[Awaiting approval<br/>second user approves]
+        MAP -- not the saved one, two-person on --> APR[Awaiting approval<br/>another account approves]
         APR --> RUN
         UP -- known administrator --> RUN
         MAP --> RUN[Row checks R0-R6<br/>hub/ingest.py]
@@ -57,7 +57,9 @@ the autoincrement counter so removed newest entries are caught.
 thread ever waits on a receiver. A worker sends (5 second wall clock, headers included, body never read),
 then takes the lock only to write `webhook_sent` or `webhook_failed`. Each client may have 5 jobs queued or
 running; beyond that a send is skipped and logged, so one client's slow receivers fill at most 5 of the 16
-workers. While a client's intake is paused, payloads wait in `held_hooks` and go out when it resumes.
+workers. While a client's intake is paused, payloads wait in `held_hooks`, one row per webhook that existed
+then. On resume they go out as slots allow, and each finished send hands its slot straight to the oldest held
+row, so a held event waits for room but is never skipped.
 
 **Request ids.** Middleware gives every request an id, returns it in `X-Request-ID` and error bodies, and puts it
 in a context variable that the audit writer adds to each entry (and into the entry's hash).
@@ -68,6 +70,11 @@ in a context variable that the audit writer adds to each entry (and into the ent
 whole in `bids` as computed at that moment, so later notices or statements do not rewrite it. Adding a notice
 and saving a bid are audited (`cashflow_added`, `bid_saved`). An interest's rows are filtered in Python; normalised
 key columns with an index are the step up if one client holds many thousands of positions.
+
+**Parsing outside the lock.** Upload, confirm and approve read the file and check every row before taking the
+lock, then take it only for the duplicate rule and the inserts (re-checking the statement's state first).
+Parsing is CPU work that holds the GIL, so the GIL switch interval is set to 0.5 ms: another client's request
+then waits milliseconds, not the length of the parse. A worker process for parsing is the step up.
 
 **Limits.** One process-wide lock serialises database work; it is released as soon as a handler returns.
 That is fine for a handful of analysts; the step up is Postgres with row-level tenancy and a job queue for

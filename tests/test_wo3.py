@@ -43,12 +43,12 @@ def xlsx_declaring(total: int) -> bytes:
     return out.getvalue()
 
 
-def test_xlsx_that_unpacks_past_50_mb_is_413_and_audited(login):
+def test_xlsx_that_unpacks_past_the_cap_is_413_and_audited(login):
     data = xlsx_declaring(51 * 1024 * 1024)
     assert len(data) < 80_000  # about 50 KB on disk
     c = login()
     r = upload(c, data, name="bomb.xlsx")
-    assert r.status_code == 413 and "50 MB" in r.json()["detail"]
+    assert r.status_code == 413 and "5 MB" in r.json()["detail"]  # WO-5: cap lowered from 50 MB
     r = upload(c, b"PK\x03\x04 not really a zip", name="broken.xlsx")
     assert r.status_code == 422 and "zip" in r.json()["detail"]
     assert types(c).count("upload_rejected") == 2
@@ -246,13 +246,13 @@ def test_pause_intake_blocks_uploads_and_holds_webhooks(app, login):
     assert adm.put("/api/settings", json={"intake_paused": True}).json()["intake_paused"] is True
     r = upload(ana, csv_bytes(row("LP Two")), name="b.csv")
     assert r.status_code == 423 and "paused" in r.json()["detail"]
-    assert ana.post(f"/api/statements/{waiting['id']}/mapping", json=waiting["suggestion"]).json()["status"] == "processed"
-    assert hm.wait_webhooks(app) and app.state.sent == []
+    assert ana.post(f"/api/statements/{waiting['id']}/mapping", json=waiting["suggestion"]).status_code == 423  # WO-5
     assert adm.put("/api/settings", json={"intake_paused": False}).status_code == 200
+    assert ana.post(f"/api/statements/{waiting['id']}/mapping", json=waiting["suggestion"]).json()["status"] == "processed"
     assert hm.wait_webhooks(app) and len(app.state.sent) == 1
     assert json.loads(app.state.sent[0][1])["statement_id"] == waiting["id"]
     t = types(adm)
-    for e in ("intake_paused", "upload_rejected", "webhook_held", "intake_resumed", "webhook_sent"):
+    for e in ("intake_paused", "upload_rejected", "intake_resumed", "webhook_sent"):  # held events: test_wo5
         assert e in t, e
     assert upload(ana, csv_bytes(row("LP Two")), name="b.csv").status_code == 201
 
@@ -262,8 +262,9 @@ def test_two_person_mapping_change(login):
     adm, ana, ben = login(user="ad", role="admin"), login(), login(user="ben")
     load(ana, csv_bytes(GOOD))  # off: one person, as before
     assert adm.put("/api/settings", json={"two_person_mapping": True}).status_code == 200
-    first = load(ana, csv_bytes(GOOD), name="new.csv", administrator="New Admin")  # first mapping: still one person
-    assert first["status"] == "processed"
+    first = load(ana, csv_bytes(row("LP New")), name="new.csv", administrator="New Admin")
+    assert first["status"] == "awaiting_approval"  # WO-5: a first mapping waits for a second person too
+    assert ben.post(f"/api/statements/{first['id']}/approve", json={}).json()["status"] == "processed"
     head2 = [h if h != "Paid In" else "Called" for h in HEAD]  # the administrator renamed a column
     s = upload(ana, csv_bytes(row("LP Two"), head=head2), name="c.csv").json()
     assert s["status"] == "needs_mapping"
@@ -279,7 +280,7 @@ def test_two_person_mapping_change(login):
     assert r.status_code == 200 and r.json()["status"] == "processed" and r.json()["positions"] == 1
     assert ben.post(f"/api/statements/{s['id']}/approve", json={}).status_code == 409
     entries = adm.get("/api/audit").json()
-    ok = next(e for e in entries if e["type"] == "mapping_approved")["payload"]
+    ok = next(e for e in entries if e["type"] == "mapping_approved" and e["payload"]["statement_id"] == s["id"])["payload"]
     assert ok["submitted_by"] == "ana" and ok["approved_by"] == "ben" and ok["mapping"]["Called"] == "contributions"
     no = next(e for e in entries if e["type"] == "mapping_rejected")["payload"]
     assert no["submitted_by"] == "ana" and no["rejected_by"] == "ben"

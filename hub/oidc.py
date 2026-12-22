@@ -98,7 +98,7 @@ class OIDC:
         return f"{self.conf()['authorization_endpoint']}?{urlencode(q)}"
 
     def callback(self, session: dict, code: str, state: str) -> dict:
-        """{"user","tenant","role"} for a good callback. Raises ValueError otherwise."""
+        """{"user","tenant","role","uid"} for a good callback; uid is the issuer and sub. Raises ValueError otherwise."""
         pending = session.pop("oidc", None)
         if not pending or not code or not hmac.compare_digest(state or "", pending["state"]):
             raise ValueError("state mismatch")
@@ -114,4 +114,4 @@ class OIDC:
             raise ValueError("no tenant claim")
         role = pick_role(claims.get("roles"))
         user = claims.get("preferred_username") or claims.get("email") or claims["sub"]
-        return {"user": str(user), "tenant": tenant, "role": role}
+        return {"user": str(user), "tenant": tenant, "role": role, "uid": f"{c['issuer']}|{claims['sub']}"}

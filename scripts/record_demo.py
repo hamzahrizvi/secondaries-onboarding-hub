@@ -170,7 +170,7 @@ def main() -> None:
                 pg.wait_for_selector("#auChain .pill.ok")
                 pause(6)
 
-                pg.goto(base + "/docs")
+                pg.goto(base + "/docs")  # API docs exist only with dev sign-in, which this demo uses
                 pg.wait_for_selector("text=Secondaries Onboarding Hub", timeout=30000)
                 pause(4)
                 pg.mouse.wheel(0, 1200)
