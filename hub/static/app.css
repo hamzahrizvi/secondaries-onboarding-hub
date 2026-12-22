@@ -337,6 +337,34 @@ input[type="date"].field { color-scheme:dark; }
 .map-row .src b .pill { vertical-align:1px; margin-left:4px; }
 .map-row.gone { opacity:.45; }
 .mid small.wait { color:var(--amber); }
+/* Source panel (WO-8) */
+@media (min-width:600px) {
+  dialog.sheet.drawer { margin:0 0 0 auto; height:100%; max-height:100%; max-width:min(600px, 92vw); border-radius:24px 0 0 24px; }
+  dialog.sheet.drawer[open] { animation:sideIn .28s var(--ease) both; }
+}
+@keyframes sideIn { from { transform:translateX(40px); opacity:0; } }
+.sheet.drawer .kv { padding:5px 0; }
+.src-grid { margin:12px 0; overflow-x:auto; border:1px solid var(--stroke); border-radius:14px; }
+.src-grid table { border-collapse:collapse; font-size:12.5px; white-space:nowrap; }
+.src-grid th, .src-grid td { padding:5px 9px; text-align:left; border-right:1px solid rgba(255,255,255,.06); max-width:180px; overflow:hidden; text-overflow:ellipsis; }
+.src-grid tr:first-child th { color:var(--dim); font-weight:500; border-bottom:1px solid var(--stroke); }
+.src-grid th .col { display:block; font:600 11px var(--mono); color:var(--aqua); }
+.src-grid tbody th, .src-grid tr > th:first-child { color:var(--dim); font:500 11.5px var(--mono); }
+.src-grid tr.on { background:rgba(94,230,255,.1); }
+.src-grid td.mapped { box-shadow:inset 0 0 0 1.5px var(--aqua); }
+.src-grid td.bad { box-shadow:inset 0 0 0 1.5px var(--bad); color:var(--bad); }
+.src-grid td small { display:block; font:600 10px var(--mono); color:var(--aqua); text-transform:uppercase; letter-spacing:.04em; }
+.src-grid td.bad small { color:var(--bad); }
+.src-list { margin-bottom:14px; font-size:13.5px; }
+.src-list > div { display:grid; grid-template-columns:minmax(0, 1.2fr) 52px minmax(0, 1fr) minmax(0, 1fr); gap:8px; padding:6px 2px; }
+.src-list > div:not(.thead) + div { border-top:1px solid rgba(255,255,255,.05); }
+.src-list > div > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.src-list .bad { color:var(--bad); }
+.src-none { display:flex; gap:12px; align-items:flex-start; margin:8px 0 16px; }
+.src-btn { flex:none; }
+button.tr { cursor:pointer; } button.tr:hover { background:rgba(255,255,255,.06); }
+.link { color:inherit; text-decoration:underline dotted; text-underline-offset:3px; cursor:pointer; padding:0; font:inherit; }
+.link:hover { color:var(--aqua); }
 .form-grid { display:grid; grid-template-columns:1fr 1fr; gap:0 10px; }
 .form-grid .wide { grid-column:1 / -1; }
 

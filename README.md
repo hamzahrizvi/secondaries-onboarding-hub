@@ -36,7 +36,9 @@ Every company, fund, LP and administrator name in `samples/`, the tests and the 
 7. writes every upload, mapping decision and resolution to a hash-chained audit log, with the request id,
    and lets an admin export it as a zip with a manifest,
 8. lets an admin pause intake for a client, or require a second person for any mapping change,
-9. prices a fund interest: reference-date NAV rolled forward to closing, bids as % of NAV, best first.
+9. prices a fund interest: reference-date NAV rolled forward to closing, bids as % of NAV, best first,
+10. shows where any loaded figure came from: the file, sheet, row and cell, what the cell said, the rows around
+    it, and the original file to download.
 
 The UI: sidebar grouped into Work, View and Advanced (a floating bottom bar on a phone), Ctrl K quick actions, an
 About sheet with a short tour, hold-to-confirm for "Confirm and load" and "Discard", and every page fits the window
@@ -114,7 +116,9 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `POST /api/statements/{id}/discard` | admin, analyst | take a file waiting for mapping or approval out of the queue (409 otherwise); the same file can be uploaded again |
 | `POST /api/statements/{id}/approve`, `/reject` | admin, analyst, not the one who changed it | `{"note"}` (needed to reject) |
 | `GET /api/settings`, `PUT /api/settings` | any to read, admin to change | `{"intake_paused", "two_person_mapping"}` |
-| `GET /api/positions?fund=` | any | clean rows |
+| `GET /api/positions?fund=` | any | clean rows, each with its `source_row` |
+| `GET /api/positions/{id}/source`, `GET /api/exceptions/{id}/source` | any | where the row came from: file, sheet, `source_row`, per field `cell`, `column`, `header`, `raw`, `value`; the rows around it; for an exception its `problems` (404 for rows loaded before this existed) |
+| `GET /api/statements/{id}/file` | any | the original file, byte for byte, as an attachment (audited `file_downloaded`) |
 | `GET /api/portfolio` | any | latest row per fund and LP |
 | `GET /api/exceptions?status=open\|resolved` | any | failed rows |
 | `POST /api/exceptions/{id}/resolve` | admin, analyst | close with a note |
@@ -122,7 +126,7 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `GET /api/audit`, `GET /api/audit/verify` | any | own entries, whole-chain check |
 | `GET /api/audit/export` | admin | zip: `audit.jsonl`, `verify.json`, `manifest.txt` (sha256 of each) |
 | `GET /api/monitoring` | any | straight-through rate, median time to load, exceptions per administrator, rules fired, `drift_by_administrator` |
-| `GET /api/rollforward?fund=&lp=&reference_date=&close_date=` | any | NAV at a reference date rolled forward to closing with actual calls and distributions |
+| `GET /api/rollforward?fund=&lp=&reference_date=&close_date=` | any | NAV at a reference date rolled forward to closing with actual calls and distributions; `reference_position_id` is the position the NAV came from |
 | `POST /api/cashflows`, `GET /api/cashflows?fund=&lp=` | admin, analyst to add | call or distribution notices dated after the latest statement |
 | `POST /api/bids`, `GET /api/bids?fund=&lp=` | admin, analyst to add | bid as % of NAV: price at reference, settlement price, total exposure, implied % of adjusted NAV; listed best first; the same bid twice is a 409 |
 
@@ -184,7 +188,7 @@ or Edge is missing.
 ```
 
 Starts the hub on a fresh temporary database, signs in, uploads the four samples (three mappings confirmed,
-the Larchwick Q3 file loads straight away), uploads Larchwick Q4 (column drift: the banner, then confirm), then Portfolio, Exceptions (one resolved), Pricing (a bid on Larchwick Q2 rolled to Q3), Audit and `/docs`
+the Larchwick Q3 file loads straight away), uploads Larchwick Q4 (column drift: the banner, then confirm), then Portfolio (with a row's Source panel), Exceptions (one resolved), Pricing (a bid on Larchwick Q2 rolled to Q3), Audit and `/docs`
 (there because the demo runs with dev sign-in).
 Needs Edge and ffmpeg on PATH; uses one fixed Edge profile folder, `cv-edge-profile` in the system temp folder
 (set `HUB_EDGE_PROFILE` to use another; close any other Edge using it first). `--headed` to watch, `--speed 0.1` for a quick check run.

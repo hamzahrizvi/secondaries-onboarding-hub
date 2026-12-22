@@ -27,7 +27,10 @@ def test_rollforward_from_statements_and_notices(login):
         "fund_name": FUND, "lp_name": LP, "currency": "USD", "reference_date": Q2, "close_date": "2026-12-31",
         "nav_reference": "14625000.50", "unfunded_reference": "10000000.00", "calls_since": "500000.00",
         "distributions_since": "250000.00", "adjusted_nav": "14875000.50", "unfunded_close": "9500000.00",
-        "latest_reported": {"as_of_date": Q3, "nav": "15185000.75", "unfunded": "9500000.00"}, "flows": None, "warnings": None}
+        "latest_reported": {"as_of_date": Q3, "nav": "15185000.75", "unfunded": "9500000.00"}, "flows": None, "warnings": None,
+        "reference_position_id": j["reference_position_id"]}  # WO-8 added it; checked against the Q2 position below
+    q2 = next(p for p in c.get("/api/positions").json() if p["as_of_date"] == "2026-06-30" and p["lp_name"] == LP)
+    assert j["reference_position_id"] == q2["id"]
     sid = j["flows"][0]["source"]
     assert sid.startswith("statement:") and [f["type"] for f in j["flows"]] == ["call", "distribution"] and j["warnings"] == []
 

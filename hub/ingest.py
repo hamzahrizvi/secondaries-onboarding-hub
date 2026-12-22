@@ -124,8 +124,11 @@ def text(v) -> str:
     return str(v).strip()
 
 
-def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, dict]]]:
-    """Headers and data rows as (1-based row number, {header: cell}). Raises ValueError on a file it cannot read."""
+def grid(data: bytes, filename: str) -> dict:
+    """The first sheet as read (WO-8). {"sheet": name or None for CSV, "header_row": its source row,
+    "columns": [(0-based index, header)] for the columns that have a header, "rows": [(source row, [cells])] for the
+    non-blank rows below the header}. A source row is the row number Excel shows: 1-based, blank rows above the
+    header counted; for CSV the record number (a quoted cell with a line break is one row). ValueError when unreadable."""
     def capped(rows):
         """Rows cut to MAX_COLS with trailing blanks dropped; ValueError past MAX_ROWS."""
         out = []
@@ -138,10 +141,12 @@ def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, d
                 raise TooBig(f"The file has more than {MAX_ROWS} rows.")
         return out
 
+    sheet = None
     if filename.lower().endswith(".xlsx"):
         try:
             wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
             ws = wb.worksheets[0]
+            sheet = ws.title
             ws.reset_dimensions()  # never trust the file's <dimension>: A1:XFD2000 would pad every row to 16,384 cells
             raw = capped(ws.iter_rows(max_col=MAX_COLS, values_only=True))
             wb.close()
@@ -161,11 +166,10 @@ def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, d
         except csv.Error as e:
             raise ValueError(f"Could not read the .csv file ({e}).") from None
     blank = lambda r: all(text(c) == "" for c in r)
-    while raw and blank(raw[0]):
-        raw.pop(0)
-    if not raw:
+    top = next((i for i, r in enumerate(raw) if not blank(r)), None)  # read_only xlsx fills skipped rows, so index = row
+    if top is None:
         raise ValueError("The file is empty.")
-    cols = [(i, text(h)) for i, h in enumerate(raw[0]) if text(h)]
+    cols = [(i, text(h)) for i, h in enumerate(raw[top]) if text(h)]
     headers = [h for _, h in cols]
     if not headers:
         raise ValueError("The first row has no column headers.")
@@ -173,9 +177,15 @@ def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, d
         raise ValueError(f"Column name too long: {long[:40]}... (over {MAX_HEADER} characters).")
     if len(set(headers)) != len(headers):
         raise ValueError("Two columns have the same header.")
-    rows = [(n, {h: (r[i] if i < len(r) else None) for i, h in cols})
-            for n, r in enumerate(raw[1:], 1) if not blank(r)]
-    return headers, rows
+    return {"sheet": sheet, "header_row": top + 1, "columns": cols,
+            "rows": [(i + 1, r) for i, r in enumerate(raw) if i > top and not blank(r)]}
+
+
+def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, dict, int]]]:
+    """Headers and data rows as (row number below the header, {header: cell}, source row). ValueError when unreadable."""
+    g = grid(data, filename)
+    return [h for _, h in g["columns"]], [(src - g["header_row"], {h: (r[i] if i < len(r) else None) for i, h in g["columns"]}, src)
+                                          for src, r in g["rows"]]
 
 
 def parse_money(v, dec: str) -> Decimal:

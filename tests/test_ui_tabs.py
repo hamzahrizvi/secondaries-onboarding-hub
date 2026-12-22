@@ -281,3 +281,46 @@ def test_column_drift_banner_tags_and_monitoring(page):
     pg.locator("#moAdmins .tr", has_text="Columns changed once").wait_for()
     assert "Larchwick Fund Services" in pg.text_content("#moAdmins .tr:has-text('Columns changed once')")
     assert pg.errors == []
+
+
+def test_source_panel_from_portfolio_exceptions_and_pricing(page):
+    """The Source panel opens from a Portfolio row, an Exceptions row and Pricing's NAV at reference; it shows the
+    cell, what the file says, escapes raw text, fits the window and downloads the original."""
+    pg = page
+    two_quarters(pg)
+    cookies = {c["name"]: c["value"] for c in pg.context.cookies()}
+    with httpx.Client(base_url=pg.base, cookies=cookies) as c:  # a row with markup in a cell and a failing NAV
+        head = "Fund,Investor,Date,Ccy,Commitment,Paid In,Distributions,NAV,Unfunded,Opening NAV,Period Contributions,Period Distributions,Period Gains"
+        body = (head + "\n<b>Fund</b> Q,LP One,2026-03-31,USD,1000,600,100,n/a,400,500,60,10,0\n").encode()
+        j = c.post("/api/statements", files={"file": ("x.csv", body)}, data={"administrator": "Test Admin"}).json()
+        c.post(f"/api/statements/{j['id']}/mapping", json=j["suggestion"])
+    pg.click('nav .tab[data-t="portfolio"]')
+    on(pg, "portfolio")
+    pg.hover("#pfRows button[data-pid] .amt >> nth=0")
+    pg.locator("#tip.on", has_text="From H").wait_for()  # Larchwick NAV is column H ("Ending NAV")
+    pg.click("#pfRows button[data-pid] >> nth=0")
+    pg.wait_for_selector("#sheet[open].drawer .src-grid tr.on td.mapped")
+    assert "Download original" in pg.text_content("#sheetBody")
+    assert pg.locator("#sheetBody .src-list .mono", has_text="H").count() == 1
+    with pg.expect_download() as dl:
+        pg.click("#sheetBody a[download]")
+    assert dl.value.suggested_filename.startswith("larchwick_fund_services_2026Q")
+    assert pg.evaluate("document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth")
+    pg.keyboard.press("Escape")
+    pg.locator("#sheet").wait_for(state="hidden")
+
+    pg.click('nav .tab[data-t="exceptions"]')
+    on(pg, "exceptions")
+    pg.locator("#exRows .ex-row", has_text="LP One").locator(".src-btn").click()
+    pg.wait_for_selector("#sheet[open] .src-grid td.bad")
+    assert pg.locator("#sheetBody .src-grid td.bad", has_text="n/a").count() == 1
+    assert pg.locator("#sheetBody b", has_text="<b>Fund</b> Q").count() == 0  # escaped: shown as text, never markup
+    assert "<b>Fund</b> Q" in pg.text_content("#sheetBody .src-grid")
+    pg.click("#sheetClose")
+
+    pricing(pg)
+    pg.locator("#prFall", has_text="14,875,000.50").wait_for()
+    pg.click("#prSrc")
+    pg.locator("#sheetBody .kv", has_text="Row").wait_for()
+    assert "larchwick_fund_services_2026Q2.csv" in pg.text_content("#sheetBody")
+    assert [e for e in pg.errors if "status of 422" not in e] == []
