@@ -1,0 +1,9 @@
+{
+  "name": "hub-test-idp",
+  "private": true,
+  "description": "Test-only OpenID provider (panva/node-oidc-provider) for tests/test_oidc_real.py",
+  "type": "module",
+  "dependencies": {
+    "oidc-provider": "9.16.2"
+  }
+}

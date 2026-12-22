@@ -77,6 +77,17 @@ marked Secure.
 4. Settings: `OIDC_ISSUER=https://<your-domain>/` (with the trailing slash, as Auth0 publishes it),
    `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` from the app, `OIDC_TENANT_CLAIM=https://hub.example.com/client`.
 
+## Tested against
+
+- **node-oidc-provider 9.16.2** (panva, OpenID Certified), in CI on every push: `tests/test_oidc_real.py` starts
+  it (`tests/idp/server.mjs`: one client, code flow with PKCE required, RS256 ID tokens, the tenant in a
+  `client` claim, a `roles` claim, two accounts in two tenants) and drives its own login and consent pages to
+  the hub's callback. Checked: right user, tenant, role and account id; the second account sees only its
+  tenant; a tampered `state` and a replayed code are refused; sign-out. Locally it skips unless `node` is on
+  PATH and `npm ci` has been run in `tests/idp`.
+- **Microsoft Entra ID and Auth0 have not been tested.** The steps above follow their documentation; the first
+  real sign-in is the test.
+
 ## Checking it without a real provider
 
 `tests/mock_idp.py` is a small local OIDC provider (discovery, JWKS, auto-approving `/authorize`, `/token`
