@@ -183,16 +183,18 @@ def test_discovery_issuer_must_match(monkeypatch):
         OIDC("https://idp.test", "hub", "s", "tid", None).conf()
 
 
-def test_session_secret_required_without_dev_login(tmp_path, monkeypatch):
+def test_session_secret_required_only_for_served_app(tmp_path, monkeypatch):
     monkeypatch.delenv("HUB_SESSION_SECRET", raising=False)
-    with pytest.raises(RuntimeError, match="HUB_SESSION_SECRET"):
-        with TestClient(create_app(str(tmp_path / "a.db"))):
+    with TestClient(create_app(str(tmp_path / "a.db"))) as c:  # contract: create_app gives a working app
+        assert c.get("/auth/config").json() == {"dev_login": False, "sso": False}
+    with pytest.raises(RuntimeError, match="HUB_SESSION_SECRET"):  # how the module-level app is built
+        with TestClient(create_app(str(tmp_path / "b.db"), require_secret=True)):
             pass
-    with TestClient(create_app(str(tmp_path / "b.db"), dev_login=True)) as c:  # dev login may run without it
+    with TestClient(create_app(str(tmp_path / "c.db"), dev_login=True, require_secret=True)) as c:
         assert c.get("/auth/config").status_code == 200
     monkeypatch.setenv("HUB_SESSION_SECRET", "x" * 32)
-    with TestClient(create_app(str(tmp_path / "c.db"))) as c:
-        assert c.get("/auth/config").json() == {"dev_login": False, "sso": False}
+    with TestClient(create_app(str(tmp_path / "d.db"), require_secret=True)) as c:
+        assert c.get("/auth/config").status_code == 200
 
 
 def test_secure_cookie_by_default(tmp_path, monkeypatch):

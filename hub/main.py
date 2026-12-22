@@ -280,9 +280,11 @@ def processed(request: Request, tasks: BackgroundTasks, con, u: dict, st, mappin
 
 # ---- app ----
 
-def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bool | None = None) -> FastAPI:
+def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bool | None = None,
+               require_secret: bool = False) -> FastAPI:
     """allow_private_webhooks (or env HUB_ALLOW_PRIVATE_WEBHOOKS=1) lets webhooks reach loopback/private hosts.
-    Off by default; for local testing only."""
+    Off by default; for local testing only. require_secret: refuse to start without HUB_SESSION_SECRET unless
+    dev login is on (the served module-level app sets it; otherwise a random per-process key is used)."""
     if allow_private_webhooks is None:
         allow_private_webhooks = os.environ.get("HUB_ALLOW_PRIVATE_WEBHOOKS") == "1"
     oidc_env = [os.environ.get(k) for k in ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET")]
@@ -296,7 +298,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     @asynccontextmanager
     async def lifespan(_app):
         # Checked when the server starts, not in create_app: the module-level `app` is built on import (contract).
-        if not dev_login and not session_secret:
+        if require_secret and not dev_login and not session_secret:
             raise RuntimeError("HUB_SESSION_SECRET is required unless HUB_DEV_LOGIN=1.")
         yield
 
@@ -519,4 +521,4 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     return app
 
 
-app = create_app(os.environ.get("HUB_DB", "hub.db"), dev_login=os.environ.get("HUB_DEV_LOGIN") == "1")
+app = create_app(os.environ.get("HUB_DB", "hub.db"), dev_login=os.environ.get("HUB_DEV_LOGIN") == "1", require_secret=True)
