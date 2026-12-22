@@ -331,6 +331,12 @@ input[type="date"].field { color-scheme:dark; }
 .pick { display:flex; align-items:center; gap:8px; text-align:left; height:auto; min-height:34px; padding-top:4px; padding-bottom:4px; }
 .pick .mid b { font-size:13.5px; } .pick .mid small { font-size:12px; }
 .pick .ic { flex:none; width:16px; height:16px; transform:rotate(90deg); color:var(--dim); }
+.drift { display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; padding:10px 14px; border-color:rgba(255,210,122,.45); }
+.drift > .ic { flex:none; width:18px; height:18px; color:var(--amber); }
+.drift b { font-weight:600; font-size:14px; }
+.map-row .src b .pill { vertical-align:1px; margin-left:4px; }
+.map-row.gone { opacity:.45; }
+.mid small.wait { color:var(--amber); }
 .form-grid { display:grid; grid-template-columns:1fr 1fr; gap:0 10px; }
 .form-grid .wide { grid-column:1 / -1; }
 

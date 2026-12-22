@@ -96,6 +96,9 @@ CREATE TABLE IF NOT EXISTS cashflows (
 CREATE TABLE IF NOT EXISTS bids (
   id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, fund_name TEXT NOT NULL, lp_name TEXT NOT NULL,
   body_json TEXT NOT NULL, implied TEXT, created_at TEXT NOT NULL);
+-- the audit log is append-only in the database itself: editing it takes a schema change first (WO-7)
+CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'The audit log is append-only.'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'The audit log is append-only.'); END;
 CREATE TABLE IF NOT EXISTS held_hooks (
   id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, actor TEXT NOT NULL, statement_id INTEGER NOT NULL,
   body BLOB NOT NULL, request_id TEXT, webhook_id INTEGER);
@@ -103,7 +106,9 @@ CREATE TABLE IF NOT EXISTS held_hooks (
 # Columns added after WO-1: added to an older database on start.
 MIGRATIONS = ["ALTER TABLE audit ADD COLUMN request_id TEXT", "ALTER TABLE statements ADD COLUMN pending_json TEXT",
               "ALTER TABLE statements ADD COLUMN pending_by TEXT", "ALTER TABLE statements ADD COLUMN pending_by_id TEXT",
-              "ALTER TABLE held_hooks ADD COLUMN webhook_id INTEGER"]
+              "ALTER TABLE held_hooks ADD COLUMN webhook_id INTEGER",
+              # WO-7: every header a mapping was confirmed with (unused ones too), and a waiting file's column drift
+              "ALTER TABLE mappings ADD COLUMN headers_json TEXT", "ALTER TABLE statements ADD COLUMN drift_json TEXT"]
 
 
 def read_env(path: Path) -> dict:
@@ -325,6 +330,7 @@ def statement_view(r) -> dict:
     if r["status"] in ("needs_mapping", "awaiting_approval"):
         out |= {"headers": json.loads(r["headers_json"]), "sample_rows": json.loads(r["sample_json"]),
                 "suggestion": json.loads(r["suggestion_json"] or "null")}
+    out["drift"] = json.loads(r["drift_json"] or "null") if r["status"] in ("needs_mapping", "awaiting_approval") else None
     if r["status"] == "awaiting_approval":
         out["pending"] = json.loads(r["pending_json"]) | {"submitted_by": r["pending_by"], "submitted_by_id": r["pending_by_id"]}
     return out
@@ -539,21 +545,51 @@ def wait_webhooks(app, timeout: float = 10) -> bool:
         return app.state.hooks_cv.wait_for(lambda: not any(app.state.in_flight.values()), timeout)
 
 
-def processed(request: Request, con, u: dict, st, checked: list, how: str) -> dict:
-    npos, nexc = process(con, st, checked)
-    audit.log(con, u["tenant"], actor(u), "statement_processed",
-              {"statement_id": st["id"], "positions": npos, "exceptions": nexc, "mapping": how})
-    body = json.dumps({"event": "statement.processed", "statement_id": st["id"], "tenant": u["tenant"],
-                       "positions": npos, "exceptions": nexc}, separators=(",", ":")).encode()
+def announce(request: Request, con, u: dict, sid: int, event: dict) -> None:
+    """Posts an event to each of the tenant's webhooks (lock held): held while intake is paused, capped as usual."""
+    body = json.dumps(event, separators=(",", ":")).encode()
     hooks = [w["id"] for w in con.execute("SELECT id FROM webhooks WHERE tenant = ? ORDER BY id", (u["tenant"],))]
     if hooks:
         if settings_of(con, u["tenant"])["intake_paused"]:  # held until intake resumes, for the hooks there now
             con.executemany("INSERT INTO held_hooks (tenant, actor, statement_id, body, request_id, webhook_id) VALUES (?,?,?,?,?,?)",
-                            [(u["tenant"], actor(u), st["id"], body, audit.request_id.get(), w) for w in hooks])
-            audit.log(con, u["tenant"], actor(u), "webhook_held", {"statement_id": st["id"], "webhook_ids": hooks})
+                            [(u["tenant"], actor(u), sid, body, audit.request_id.get(), w) for w in hooks])
+            audit.log(con, u["tenant"], actor(u), "webhook_held", {"statement_id": sid, "webhook_ids": hooks})
         else:
-            deliver(request.app, con, u["tenant"], actor(u), st["id"], body, audit.request_id.get())
+            deliver(request.app, con, u["tenant"], actor(u), sid, body, audit.request_id.get())
+
+
+def processed(request: Request, con, u: dict, st, checked: list, how: str) -> dict:
+    npos, nexc = process(con, st, checked)
+    audit.log(con, u["tenant"], actor(u), "statement_processed",
+              {"statement_id": st["id"], "positions": npos, "exceptions": nexc, "mapping": how})
+    announce(request, con, u, st["id"], {"event": "statement.processed", "statement_id": st["id"], "tenant": u["tenant"],
+                                         "positions": npos, "exceptions": nexc})
     return {"id": st["id"], "status": "processed", "positions": npos, "exceptions": nexc, "duplicate_file": False}
+
+
+def drift_by_administrator(con, tenant: str) -> list[dict]:
+    """Column-drift alerts per administrator, from the audit log: most first."""
+    by = {}
+    for r in con.execute("SELECT ts, payload_json FROM audit WHERE tenant = ? AND type = 'column_drift' ORDER BY id", (tenant,)):
+        name = json.loads(r["payload_json"])["administrator"]
+        d = by.setdefault(name.casefold(), {"count": 0})
+        d |= {"administrator": name, "count": d["count"] + 1, "last_at": r["ts"]}
+    return sorted(by.values(), key=lambda d: (-d["count"], d["administrator"].casefold()))
+
+
+def saved_headers(saved) -> list[str]:
+    """Headers a mapping was confirmed with; a mapping saved before WO-7 has only its mapped columns."""
+    return json.loads(saved["headers_json"] or "null") or list(json.loads(saved["mapping_json"]))
+
+
+def same_headers(a: list[str], b: list[str]) -> bool:
+    return {ingest.norm(h) for h in a} == {ingest.norm(h) for h in b}
+
+
+def save_mapping(con, tenant: str, st, mapping: dict, fmt: str, dec: str, by: str) -> None:
+    con.execute("INSERT OR REPLACE INTO mappings (tenant, admin_key, mapping_json, date_format, decimal, saved_by, saved_at, "
+                "headers_json) VALUES (?,?,?,?,?,?,?,?)", (tenant, st["administrator"].casefold(), json.dumps(mapping), fmt,
+                dec, by, now(), st["headers_json"]))
 
 
 # ---- app ----
@@ -737,10 +773,13 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         sample = [cells for _, cells in rows[:3]]
         with tx(app_) as con:
             saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()
-        if saved and set(json.loads(saved["mapping_json"])) <= set(headers):  # loads straight away: check rows now
-            checked = check(rows, json.loads(saved["mapping_json"]), saved["date_format"], saved["decimal"])
+        drifted = None
+        if saved and same_headers(headers, saved_headers(saved)):  # loads straight away: check rows now
+            by = {ingest.norm(h): t for h, t in json.loads(saved["mapping_json"]).items()}
+            checked = check(rows, {h: by[ingest.norm(h)] for h in headers if ingest.norm(h) in by},
+                            saved["date_format"], saved["decimal"])
         else:
-            saved = None
+            drifted, saved = saved, None
         with tx(app_) as con:
             if dup := con.execute("SELECT * FROM statements WHERE tenant = ? AND sha256 = ?", (u["tenant"], sha)).fetchone():
                 audit.log(con, u["tenant"], actor(u), "duplicate_file", {"statement_id": dup["id"], "filename": name, "sha256": sha})
@@ -762,9 +801,20 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             except Exception as e:
                 log.warning("LLM suggestion failed, using heuristic: %s", type(e).__name__)
         suggestion = suggestion or ingest.heuristic_suggest(headers, sample)
+        drift = None
+        if drifted:  # the administrator changed its columns: say what changed and carry the saved mapping over
+            lists, mapping, suggested = ingest.column_drift(headers, saved_headers(drifted), json.loads(drifted["mapping_json"]),
+                                                          suggestion["mapping"])
+            suggestion = {"mapping": mapping, "date_format": drifted["date_format"], "decimal": drifted["decimal"],
+                          "suggested_by": suggestion["suggested_by"] if suggested else "saved"}
+            drift = {"administrator": adm} | lists
         with tx(app_) as con:
-            con.execute("UPDATE statements SET suggestion_json = ? WHERE id = ?", (json.dumps(suggestion), st["id"]))
+            con.execute("UPDATE statements SET suggestion_json = ?, drift_json = ? WHERE id = ?",
+                        (json.dumps(suggestion), json.dumps(drift) if drift else None, st["id"]))
             audit.log(con, u["tenant"], actor(u), "mapping_suggested", {"statement_id": st["id"], "suggestion": suggestion})
+            if drift:
+                audit.log(con, u["tenant"], actor(u), "column_drift", {"statement_id": st["id"]} | drift)
+                announce(request, con, u, st["id"], {"event": "statement.drift", "statement_id": st["id"], "tenant": u["tenant"]} | drift)
             st = con.execute("SELECT * FROM statements WHERE id = ?", (st["id"],)).fetchone()
         return JSONResponse(statement_view(st) | {"duplicate_file": False}, status_code=201)
 
@@ -807,7 +857,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?",
                             (u["tenant"], st["administrator"].casefold())).fetchone()
         same = saved is not None and new == {"mapping": json.loads(saved["mapping_json"]), "date_format": saved["date_format"],
-                                             "decimal": saved["decimal"]}
+                                             "decimal": saved["decimal"]} and same_headers(json.loads(st["headers_json"]), saved_headers(saved))
         # With two-person on, any mapping that is not exactly the saved one waits, a new administrator's first included.
         if settings_of(con, u["tenant"])["two_person_mapping"] and not same:
             con.execute("UPDATE statements SET status = 'awaiting_approval', pending_json = ?, pending_by = ?, pending_by_id = ? "
@@ -816,8 +866,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
                       {"statement_id": st["id"], "administrator": st["administrator"], "submitted_by": u["user"],
                        "submitted_by_id": u["uid"], "first_mapping": saved is None} | new)
             return {"id": st["id"], "status": "awaiting_approval", "positions": 0, "exceptions": 0, "duplicate_file": False}
-        con.execute("INSERT OR REPLACE INTO mappings VALUES (?,?,?,?,?,?,?)", (u["tenant"], st["administrator"].casefold(),
-                    json.dumps(mapping), new["date_format"], new["decimal"], u["user"], now()))
+        save_mapping(con, u["tenant"], st, mapping, new["date_format"], new["decimal"], u["user"])
         audit.log(con, u["tenant"], actor(u), "mapping_confirmed", {"statement_id": st["id"], "administrator": st["administrator"],
                   "mapping": mapping, "date_format": new["date_format"], "decimal": new["decimal"]})
         return processed(request, con, u, st, checked, "confirmed")
@@ -842,8 +891,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             st, p2 = waiting(con, sid, u, loads=True)
             if p2 != p:
                 raise HTTPException(409, "The waiting mapping changed; open it again.")
-            con.execute("INSERT OR REPLACE INTO mappings VALUES (?,?,?,?,?,?,?)", (u["tenant"], st["administrator"].casefold(),
-                        json.dumps(p["mapping"]), p["date_format"], p["decimal"], st["pending_by"], now()))
+            save_mapping(con, u["tenant"], st, p["mapping"], p["date_format"], p["decimal"], st["pending_by"])
             con.execute("UPDATE statements SET pending_json = NULL, pending_by = NULL, pending_by_id = NULL WHERE id = ?", (st["id"],))
             audit.log(con, u["tenant"], actor(u), "mapping_approved", {"statement_id": st["id"], "administrator": st["administrator"],
                       "submitted_by": st["pending_by"], "submitted_by_id": st["pending_by_id"], "approved_by": u["user"],
@@ -1005,7 +1053,8 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
                     "SELECT s.administrator, count(*) AS total, sum(e.status = 'open') AS open FROM exceptions e "
                     "JOIN statements s ON s.id = e.statement_id WHERE e.tenant = ? GROUP BY s.administrator "
                     "ORDER BY total DESC, s.administrator", (t,))],
-                "rules": [{"rule": c, "rows": n} for c, n in sorted(rules.items(), key=lambda x: (-x[1], x[0]))]}
+                "rules": [{"rule": c, "rows": n} for c, n in sorted(rules.items(), key=lambda x: (-x[1], x[0]))],
+                "drift_by_administrator": drift_by_administrator(con, t)}
 
     @app.get("/api/audit/verify")
     def audit_verify(u: dict = Depends(who), con=DB):

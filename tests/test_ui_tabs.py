@@ -252,3 +252,32 @@ def test_read_only_upload_inputs_are_disabled(page):
     for sel in ("#upForm [name=administrator]", "#upForm [name=file]", "#upForm button"):
         assert pg.is_disabled(sel), sel
     assert pg.errors == []
+
+
+def test_column_drift_banner_tags_and_monitoring(page):
+    """Larchwick Q2 and Q3 loaded; Q4 renamed a column and added one: amber result, Mapping opens on it with the
+    banner and tags, the page still fits, confirming loads it and Monitoring counts the drift."""
+    pg = page
+    two_quarters(pg)
+    pg.fill("#upForm [name=administrator]", "Larchwick Fund Services")
+    pg.set_input_files("#upForm [name=file]", str(SAMPLE / "larchwick_fund_services_2026Q4.csv"))
+    pg.click("#upForm button")
+    pg.locator(".toast.warn", has_text="Columns changed: check the mapping.").wait_for()
+    on(pg, "mapping")
+    pg.locator("#mapDrift", has_text="Columns changed since the last file from Larchwick Fund Services").wait_for()
+    assert pg.locator("#mapDrift .pill").all_text_contents() == ["+1 added", "1 renamed"]
+    assert pg.locator(".map-row:has-text('Management Fees (Period)') .pill").text_content() == "new"
+    assert pg.locator(".map-row:has-text('Closing NAV') .pill").text_content() == "was Ending NAV"
+    assert pg.locator(".map-row:has-text('Closing NAV') select").input_value() == "nav"
+    assert pg.evaluate("document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth")
+    pg.hover("#mapGo")
+    pg.mouse.down()
+    pg.wait_for_timeout(1300)
+    pg.mouse.up()
+    pg.locator(".toast.ok", has_text="Saved and loaded").wait_for()
+    assert pg.is_hidden("#mapDrift")
+    pg.click('nav .tab[data-t="monitoring"]')
+    on(pg, "monitoring")
+    pg.locator("#moAdmins .tr", has_text="Columns changed once").wait_for()
+    assert "Larchwick Fund Services" in pg.text_content("#moAdmins .tr:has-text('Columns changed once')")
+    assert pg.errors == []

@@ -45,9 +45,10 @@ def test_upload_suggest_confirm_then_saved_mapping_reused(login):
     assert r.status_code == 200
     assert r.json() == {"id": j["id"], "status": "processed", "positions": 1, "exceptions": 0, "duplicate_file": False}
     assert c.post(f"/api/statements/{j['id']}/mapping", json=j["suggestion"]).status_code == 409
-    # next file from the same administrator, extra column, different order: loads with no questions
-    head2 = ["Extra"] + HEAD[::-1]
-    row2 = ["x"] + (["Fund A", "LP One", "2026-06-30"] + GOOD[3:])[::-1]
+    # next file from the same administrator, columns in another order and case: loads with no questions
+    # (an added column is column drift since WO-7: tests/test_wo7.py)
+    head2 = [h.upper() for h in HEAD[::-1]]
+    row2 = (["Fund A", "LP One", "2026-06-30"] + GOOD[3:])[::-1]
     r = upload(c, csv_bytes(row2, head=head2), administrator="  test admin ")
     assert r.status_code == 201 and r.json()["status"] == "processed" and r.json()["positions"] == 1
     p = c.get("/api/positions").json()
@@ -223,6 +224,7 @@ def test_audit_chain_events_and_tamper(app, login, tmp_path):
     v = c.get("/api/audit/verify").json()
     assert v == {"ok": True, "events": len(entries) + 1, "broken_at": None}  # + bob's login, global chain
     con = sqlite3.connect(tmp_path / "hub.db")
+    con.executescript("DROP TRIGGER audit_no_update; DROP TRIGGER audit_no_delete;")  # a tamperer needs schema access
     con.execute("UPDATE audit SET payload_json = '{\"note\": \"edited\"}' WHERE id = 3")
     con.commit()
     v = c.get("/api/audit/verify").json()
@@ -233,6 +235,7 @@ def test_audit_detects_removed_tail(login, tmp_path):
     c = login()
     load(c, csv_bytes(GOOD))
     con = sqlite3.connect(tmp_path / "hub.db")
+    con.executescript("DROP TRIGGER audit_no_update; DROP TRIGGER audit_no_delete;")  # a tamperer needs schema access
     last = con.execute("SELECT max(id) FROM audit").fetchone()[0]
     con.execute("DELETE FROM audit WHERE id = ?", (last,))
     con.commit()

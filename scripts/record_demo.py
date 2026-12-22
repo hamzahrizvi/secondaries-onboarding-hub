@@ -31,7 +31,7 @@ from hub.main import create_app  # noqa: E402
 
 PROFILE = os.environ.get("HUB_EDGE_PROFILE") or os.path.join(tempfile.gettempdir(), "cv-edge-profile")
 SAMPLES = ROOT / "samples"
-FILES = [  # (file, administrator); the last one reuses the first administrator's saved mapping
+FILES = [  # (file, administrator); the last one reuses the first administrator's saved mapping (Q4 drift comes after)
     ("larchwick_fund_services_2026Q2.csv", "Larchwick Fund Services"),
     ("brennwald_fondsverwaltung_2026Q2.csv", "Brennwald Fondsverwaltung"),
     ("saltmarsh_administration_2026Q1.xlsx", "Saltmarsh Administration"),
@@ -137,6 +137,21 @@ def main() -> None:
                     else:  # same administrator as before: loads straight away
                         pg.locator(".toast.ok", has_text="saved mapping").last.wait_for()
                         pause(5)
+
+                # Larchwick Q4: the administrator renamed a column and added one, so it stops and says what changed
+                pg.fill("#upForm [name=administrator]", "Larchwick Fund Services")
+                pg.set_input_files("#upForm [name=file]", str(SAMPLES / "larchwick_fund_services_2026Q4.csv"))
+                pause(2)
+                pg.click("#upForm button")
+                pg.locator("#mapDrift", has_text="Columns changed").wait_for()
+                pause(3)
+                pg.hover("#mapDrift .pill >> nth=1")  # hover lists the renamed column
+                pause(3)
+                pg.locator(".map-row", has_text="Closing NAV").scroll_into_view_if_needed()
+                pause(3)
+                hold(pg, "#mapGo")
+                pg.locator(".toast.ok", has_text="Saved and loaded").last.wait_for()
+                pause(3)
 
                 for tab, wait in (("portfolio", 6), ("exceptions", 4)):
                     pg.click(f'nav .tab[data-t="{tab}"]')

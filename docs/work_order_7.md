@@ -56,3 +56,17 @@ existing sample administrator (e.g. Larchwick Q4 with a renamed and an added col
 `scripts/record_demo.py` that shows the banner, confirms, and moves on.
 
 Hand-back: commit hash, exact test counts.
+
+## Add-ons (CEO approved, 22 Dec 2026)
+
+1. `suggested_by` is `"saved"` only when no header needed the suggester (for example only removed columns). If
+   any added header was run through the suggester, even if it came back null or was paired as a rename, it is
+   `"heuristic"` or `"llm"`.
+2. The audit log is append-only in the database: SQLite triggers RAISE on UPDATE and DELETE of the audit
+   table. Tamper tests that edit the database directly drop the triggers first (a tamperer needs schema
+   access). Test: an UPDATE and a DELETE through the app's connection both fail.
+3. Prompt-injection test: a header or sample cell carrying an instruction for the model, run through
+   `llm_suggest` with a fake model that obeys it; the result is still validated (no target twice, schema
+   targets only) and nothing loads from it; with the heuristic the mapping is unchanged. Only the headers and
+   up to 3 sample rows are sent to the model.
+4. Repo hygiene: `LICENSE` (MIT), `SECURITY.md`, `CONTRIBUTING.md`, a License line in the README.

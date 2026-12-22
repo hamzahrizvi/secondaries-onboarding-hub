@@ -71,6 +71,38 @@ def norm(header: str) -> str:
     return re.sub(r"[^a-z0-9]", "", h)
 
 
+def column_drift(headers: list[str], saved_headers: list[str], saved: dict, guess: dict) -> tuple[dict, dict, bool]:
+    """How a file's headers differ from the ones a mapping was saved with (WO-7), compared by norm().
+    saved: saved header -> target (unused headers may be absent); guess: the suggester's header -> target for the
+    file. Returns ({"added", "removed", "renamed"}, carried-over mapping for the file, whether the suggester was needed:
+    true when the file has any new header, even one paired as a rename or left unmapped)."""
+    in_file, was = {norm(h) for h in headers}, {norm(h) for h in saved_headers}
+    target = {norm(h): t for h, t in saved.items() if t}
+    added = [h for h in headers if norm(h) not in was]
+    removed = [h for h in saved_headers if norm(h) not in in_file]
+    pairs = {}  # removed -> added; first by the suggester's target, then by name similarity
+    for by_guess in (True, False):
+        for r in removed:
+            t, free = target.get(norm(r)), [a for a in added if a not in pairs.values()]
+            if not t or r in pairs or not free:
+                continue
+            if by_guess:
+                a = next((a for a in free if guess.get(a) == t), None)
+            else:
+                score, a = max((difflib.SequenceMatcher(None, norm(r), norm(a)).ratio(), a) for a in free)
+                a = a if score >= 0.8 else None
+            if a:
+                pairs[r] = a
+    renamed_to = {a: target[norm(r)] for r, a in pairs.items()}
+    mapping = {h: target.get(norm(h)) if norm(h) in was else renamed_to.get(h) for h in headers}
+    used = {t for t in mapping.values() if t}
+    for h in added:
+        if h not in renamed_to and (t := guess.get(h)) and t not in used:
+            mapping[h], used = t, used | {t}
+    return ({"added": [h for h in added if h not in renamed_to], "removed": [r for r in removed if r not in pairs],
+             "renamed": [{"from": r, "to": a, "target": target[norm(r)]} for r, a in pairs.items()]}, mapping, bool(added))
+
+
 def text(v) -> str:
     if v is None:
         return ""

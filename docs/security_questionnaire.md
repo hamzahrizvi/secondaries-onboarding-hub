@@ -55,8 +55,10 @@ Short answers to what a bank's vendor review usually asks, for this version of t
     itself logged. Each entry's hash covers its id, its content, its request id and the previous entry's hash, and ids must run
     without gaps, so an edited entry or a deleted one (including the newest, even after later writes) is
     detected by `GET /api/audit/verify`. Clients see only their own entries; only an admin sees the size of
-    the global chain. It is tamper-evident, not tamper-proof: someone with write access to the database could
-    rewrite the whole chain, and the latest hash is not yet published anywhere outside the app.
+    the global chain. The database refuses any UPDATE or DELETE on the audit table (triggers), so editing it
+    takes a schema change first. It is still tamper-evident, not tamper-proof: someone who can change the
+    database schema could drop the triggers and rewrite the whole chain, and the latest hash is not yet
+    published anywhere outside the app.
 13. **How are webhooks secured?** Each webhook gets its own random secret, shown once; every POST carries an
     HMAC-SHA256 of the body in `X-Hub-Signature-256`. The secret is stored in plain text in the database (it has
     to be, to sign). Only http/https URLs to public addresses are accepted: a host that resolves to a loopback,

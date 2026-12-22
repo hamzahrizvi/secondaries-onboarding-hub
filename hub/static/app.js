@@ -274,7 +274,7 @@ $("#upForm").onsubmit = e => {
       }
       if (r.duplicate_file) toast(`Already uploaded as file ${r.id}. Nothing was loaded twice.`);
       else if (r.status === "processed") await loaded(r, "Loaded with the saved mapping");
-      else { pendingId = r.id; counts(); return go("mapping"); }
+      else { pendingId = r.id; counts(); if (r.drift) toast("Columns changed: check the mapping.", "warn"); return go("mapping"); }
       counts(); loadUpload();
     } catch (err) { $("#upMsg").textContent = err.message; }
   });
@@ -296,6 +296,14 @@ async function loadMapping() {
 function renderMapping() {
   const s = statements.find(x => String(x.id) === $("#mapPick").value);
   [$("#mapGo"), $("#mapDrop")].forEach(b => setOff(b, !s || me.role === "read_only"));
+  const d = s?.drift;
+  $("#mapDrift").hidden = !d; $("#t-mapping .body").classList.toggle("rows-a1", !!d);
+  if (d) {
+    const chip = (n, text, tip) => n ? `<span class="pill wait" data-tip="${esc(tip)}">${text}</span>` : "";
+    $("#mapDrift").innerHTML = `${ic("warning")}<b>Columns changed since the last file from ${esc(d.administrator)}</b><span class="pills">
+      ${chip(d.added.length, `+${d.added.length} added`, d.added.join(", "))}${chip(d.removed.length, `−${d.removed.length} removed`, d.removed.join(", "))}
+      ${chip(d.renamed.length, `${d.renamed.length} renamed`, d.renamed.map(r => `${r.from} → ${r.to}`).join(", "))}</span>`;
+  }
   if (!s) {
     $("#mapRows").innerHTML = `<p class="empty">Every file is mapped. A file with a new layout shows up here.</p>`;
     $("#mapBy").innerHTML = ""; $("#mapInfo").textContent = "Match each column once; the next file from this administrator loads on its own.";
@@ -305,15 +313,18 @@ function renderMapping() {
   const sug = s.suggestion || {mapping: {}, date_format: "%Y-%m-%d", decimal: "."};
   $("#mapInfo").textContent = `${s.administrator}, ${plural(s.headers.length, "column")}. Starred targets are required.`;
   $("#mapBy").innerHTML = sug.suggested_by === "llm" ? state("spark", "info", "Suggested by the model from the headers and 3 sample rows")
+    : sug.suggested_by === "saved" ? state("tune", "info", "Carried over from the saved mapping")
     : state("cpu", "", "Suggested by the built-in matcher (no model)");
+  const was = Object.fromEntries((d?.renamed || []).map(r => [r.to, r.from]));
   $("#mapDate").innerHTML = [...new Set([sug.date_format, ...DATE_FORMATS])].map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join("");
   $("#mapDate").value = sug.date_format; $("#mapDec").value = sug.decimal;
   const opts = sel => `<option value="">Not used</option>` + fields.map(f => `<option value="${f}" ${f === sel ? "selected" : ""}>${LABELS[f] || f}${required.includes(f) ? " *" : ""}</option>`).join("");
   $("#mapRows").innerHTML = s.headers.map((h, i) => {
     const vals = s.sample_rows.map(r => r[i]).filter(v => v !== "");
-    return `<div class="map-row"><span class="src"><b>${esc(h)}</b><small data-tip="${esc(vals.join(" | "))}">${esc(vals.join(" · ")) || "blank"}</small></span>
+    const tag = d?.added.includes(h) ? ` <span class="pill wait">new</span>` : was[h] ? ` <span class="pill" data-tip="Renamed from ${esc(was[h])}">was ${esc(was[h])}</span>` : "";
+    return `<div class="map-row"><span class="src"><b>${esc(h)}${tag}</b><small data-tip="${esc(vals.join(" | "))}">${esc(vals.join(" · ")) || "blank"}</small></span>
       <select class="field small" data-h="${esc(h)}" aria-label="Target for ${esc(h)}">${opts(sug.mapping[h])}</select></div>`;
-  }).join("");
+  }).join("") + (d?.removed || []).map(h => `<div class="map-row gone"><span class="src"><b>${esc(h)}</b><small>No longer in the file</small></span></div>`).join("");
   stagger($("#mapRows"));
 }
 $("#mapPick").onchange = () => { $("#mapMsg").textContent = ""; renderMapping(); };
@@ -582,9 +593,14 @@ async function loadMonitoring() {
     ["Open exceptions", open.length, v => String(Math.round(v)), "Rows waiting for a person"]];
   $("#moTiles").innerHTML = tiles.map(([k, , , d], i) => `<div class="glass tile"><span class="micro">${k}</span><span class="fig" data-n="${i}">–</span><small>${d}</small></div>`).join("");
   tiles.forEach(([, v, f], i) => { const el = $(`#moTiles .fig[data-n="${i}"]`); v == null ? el.textContent = "–" : countUp(el, v, f); });
-  $("#moAdmins").innerHTML = m.exceptions_by_administrator.map(a => `<div class="tr"><span class="mid"><b>${esc(a.administrator)}</b></span>
-      <span class="amt" data-tip="${a.open} open, ${a.total - a.open} resolved">${a.open}<span class="dim"> / ${a.total}</span></span></div>`).join("")
-    || `<p class="empty">No exceptions yet.</p>`;
+  // one plain row per administrator: exceptions on the right, column changes (WO-7) on the second line
+  const ex = Object.fromEntries(m.exceptions_by_administrator.map(a => [a.administrator.toLowerCase(), a]));
+  const dr = Object.fromEntries(m.drift_by_administrator.map(a => [a.administrator.toLowerCase(), a]));
+  $("#moAdmins").innerHTML = [...new Set([...Object.keys(ex), ...Object.keys(dr)])].map(k => {
+    const a = ex[k], d = dr[k];
+    return `<div class="tr"><span class="mid"><b>${esc((a || d).administrator)}</b>${d ? `<small class="wait" data-tip="Files whose columns changed">Columns changed ${d.count === 1 ? "once" : d.count + " times"}, last ${when(d.last_at)}</small>` : ""}</span>
+      ${a ? `<span class="amt" data-tip="${a.open} open, ${a.total - a.open} exceptions resolved">${a.open}<span class="dim"> / ${a.total}</span></span>` : `<span class="amt dim">–</span>`}</div>`;
+  }).join("") || `<p class="empty">No exceptions or column changes yet.</p>`;
   $("#moRules").innerHTML = m.rules.map(r => `<div class="tr"><span class="pill stop">${esc(r.rule.split("_")[0])}</span><span class="mid"><b>${esc(RULES[r.rule] || r.rule)}</b></span>
       <span class="amt" data-tip="Rows that broke this rule">${r.rows}</span></div>`).join("") || `<p class="empty">No rule has fired.</p>`;
   stagger($("#moAdmins")); stagger($("#moRules"));

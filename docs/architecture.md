@@ -34,8 +34,11 @@ sheet (no inline code, so the CSP needs no `unsafe-inline`), calling the same AP
 `.env` next to the code at start; apps built by `create_app()` in tests read the real environment only.
 
 **Flow.** An upload is hashed; the same bytes from the same client return the earlier statement and nothing
-is loaded twice. If the client has a saved mapping for that administrator and every mapped column is in
-the file, the file is processed at once. Otherwise the hub stores the file, suggests a mapping and waits. The
+is loaded twice. If the client has a saved mapping for that administrator and the file's headers are the
+ones it was confirmed with (as a set, case and spaces aside), the file is processed at once. If the headers
+differ, that is column drift (WO-7): the hub records what was added, removed and renamed, carries the saved
+mapping over, audits `column_drift`, posts `statement.drift` to the webhooks and waits. With no saved mapping
+the hub stores the file, suggests a mapping and waits. The
 suggester never sees more than the headers and three rows, and whatever it returns is filtered to known
 target fields. A person confirms; the mapping is validated (known targets, no target twice, every required
 field mapped, a real `strptime` format) and saved, replacing the old one.
