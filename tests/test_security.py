@@ -122,6 +122,7 @@ def test_deleted_tail_stays_detected_after_next_write(login, tmp_path):
     c = login()
     load(c, csv_bytes(GOOD))
     con = sqlite3.connect(tmp_path / "hub.db")
+    con.executescript("DROP TRIGGER audit_no_update; DROP TRIGGER audit_no_delete; DROP TRIGGER audit_no_replace;")  # a tamperer needs schema access
     last = con.execute("SELECT max(id) FROM audit").fetchone()[0]
     con.execute("DELETE FROM audit WHERE id = ?", (last,))
     con.commit()

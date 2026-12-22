@@ -28,7 +28,8 @@ Every company, fund, LP and administrator name in `samples/`, the tests and the 
 2. suggests how its columns map to one standard schema (synonym table plus fuzzy match, or an LLM if a key is set;
    the LLM only ever sees the headers and up to 3 sample rows),
 3. lets a person confirm the mapping, then saves it for that client and administrator so the next file loads
-   without asking (a file uploaded by mistake can be discarded while it waits),
+   without asking (a file uploaded by mistake can be discarded while it waits); if the administrator adds,
+   drops or renames a column, the file stops, the hub says exactly what changed and carries the mapping over,
 4. checks every row with coded rules (roll-forward, unfunded, quarter-end, currency, duplicates, negatives, parse),
 5. keeps failed rows in an exceptions queue with the reason until someone resolves them with a note,
 6. serves clean positions over a REST API and a signed webhook, per client tenant, behind login with roles,
@@ -80,6 +81,7 @@ start; a variable already set in the environment wins, and no value is ever logg
 | `brennwald_fondsverwaltung_2026Q2.csv` | Brennwald Fondsverwaltung | German headers, `;` separated, `dd.mm.yyyy`, EUR, decimal comma | a 15 May date (R3), an unfunded figure off (R2) |
 | `saltmarsh_administration_2026Q1.xlsx` | Saltmarsh Administration | Excel dates and numbers, GBP | one row repeated (R5) |
 | `larchwick_fund_services_2026Q3.csv` | Larchwick Fund Services | same layout as Q2 | nothing: loads with the saved mapping |
+| `larchwick_fund_services_2026Q4.csv` | Larchwick Fund Services | "Ending NAV" renamed "Closing NAV", a fee column added | column drift: waits on Mapping with the old mapping carried over |
 
 In the UI: Upload, type the administrator name, pick the file, Check and load, then hold Confirm and load on
 the Mapping page (about a second; holding Space works too).
@@ -106,7 +108,7 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `GET /auth/login`, `GET /auth/callback` | | SSO |
 | `GET /api/schema` | any | target fields |
 | `POST /api/statements` | admin, analyst | upload (multipart `file`, `administrator`) |
-| `GET /api/statements`, `GET /api/statements/{id}` | any | files, newest first |
+| `GET /api/statements`, `GET /api/statements/{id}` | any | files, newest first; a waiting file carries `drift` (`administrator`, `added`, `removed`, `renamed` [`from`, `to`, `target`]) or null |
 | `POST /api/statements/{id}/mapping` | admin, analyst | confirm mapping, save it, process (or `awaiting_approval` if two-person is on and it is not exactly the saved mapping, a first mapping included) |
 | `POST /api/statements/{id}/discard` | admin, analyst | take a file waiting for mapping or approval out of the queue (409 otherwise); the same file can be uploaded again |
 | `POST /api/statements/{id}/approve`, `/reject` | admin, analyst, not the one who changed it | `{"note"}` (needed to reject) |
@@ -115,10 +117,10 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `GET /api/portfolio` | any | latest row per fund and LP |
 | `GET /api/exceptions?status=open\|resolved` | any | failed rows |
 | `POST /api/exceptions/{id}/resolve` | admin, analyst | close with a note |
-| `POST/GET /api/webhooks`, `DELETE /api/webhooks/{id}` | admin | `statement.processed` events, `X-Hub-Signature-256` HMAC; public hosts only, https unless dev sign-in is on, one per URL (409), 5 per client |
+| `POST/GET /api/webhooks`, `DELETE /api/webhooks/{id}` | admin | `statement.processed` and `statement.drift` events, `X-Hub-Signature-256` HMAC; public hosts only, https unless dev sign-in is on, one per URL (409), 5 per client |
 | `GET /api/audit`, `GET /api/audit/verify` | any | own entries, whole-chain check |
 | `GET /api/audit/export` | admin | zip: `audit.jsonl`, `verify.json`, `manifest.txt` (sha256 of each) |
-| `GET /api/monitoring` | any | straight-through rate, median time to load, exceptions per administrator, rules fired |
+| `GET /api/monitoring` | any | straight-through rate, median time to load, exceptions per administrator, rules fired, `drift_by_administrator` |
 | `GET /api/rollforward?fund=&lp=&reference_date=&close_date=` | any | NAV at a reference date rolled forward to closing with actual calls and distributions |
 | `POST /api/cashflows`, `GET /api/cashflows?fund=&lp=` | admin, analyst to add | call or distribution notices dated after the latest statement |
 | `POST /api/bids`, `GET /api/bids?fund=&lp=` | admin, analyst to add | bid as % of NAV: price at reference, settlement price, total exposure, implied % of adjusted NAV; listed best first; the same bid twice is a 409 |
@@ -126,7 +128,9 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 Every response carries `X-Request-ID`; errors are `{"detail", "request_id"}` with `detail` a plain sentence
 ("Add a note."); a body that fails validation also carries the raw `errors` list. Uploads, mapping confirms and
 approvals answer 423 while intake is paused (requests already under way finish), an .xlsx that unpacks to more
-than 5 MB answers 413, and a file with headers but no data rows answers 422.
+than 5 MB answers 413, and a file with headers but no data rows, or a column name over 200 characters,
+answers 422. The audit entry and webhook post for column drift list at most 50 names per list, with
+`"truncated": true` and the full `counts` when cut; the statement itself keeps every name.
 
 API docs (`/docs`, `/redoc`, `/openapi.json`) are served only with dev sign-in (`HUB_DEV_LOGIN=1`); a
 production deployment has none.
@@ -163,9 +167,14 @@ or Edge is missing.
 ```
 
 Starts the hub on a fresh temporary database, signs in, uploads the four samples (three mappings confirmed,
-the Larchwick Q3 file loads straight away), then Portfolio, Exceptions (one resolved), Pricing (a bid on Larchwick Q2 rolled to Q3), Audit and `/docs`
+the Larchwick Q3 file loads straight away), uploads Larchwick Q4 (column drift: the banner, then confirm), then Portfolio, Exceptions (one resolved), Pricing (a bid on Larchwick Q2 rolled to Q3), Audit and `/docs`
 (there because the demo runs with dev sign-in).
 Needs Edge and ffmpeg on PATH; uses one fixed Edge profile folder, `cv-edge-profile` in the system temp folder
 (set `HUB_EDGE_PROFILE` to use another; close any other Edge using it first). `--headed` to watch, `--speed 0.1` for a quick check run.
 
-See `docs/architecture.md`, `docs/security_questionnaire.md` and `docs/runbook.md`.
+See `docs/architecture.md`, `docs/security_questionnaire.md` and `docs/runbook.md`. To report a security issue,
+see `SECURITY.md`; to contribute, `CONTRIBUTING.md`.
+
+## License
+
+MIT, see `LICENSE`.

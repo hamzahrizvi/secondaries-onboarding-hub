@@ -23,12 +23,15 @@
 
 ## A client's administrator changed its columns
 
-What happens: on upload the hub looks for the saved mapping for this client and administrator. If any mapped
-column is missing from the new file, the file is not processed; it shows as **needs mapping** with a fresh
-suggestion. Added columns alone do not trigger this (they are ignored).
+What happens: on upload the hub compares the file's headers with the ones the saved mapping was confirmed
+with (case and spacing aside). Any added, removed or renamed column stops the file: it shows as **needs
+mapping** with a "Columns changed" banner, an amber result on Upload, a `column_drift` audit entry and a
+`statement.drift` webhook post. The saved mapping is carried over: kept columns keep their field, a renamed
+column keeps its old field, a new column gets a suggestion.
 
-1. Open **Mapping**, pick the file. Check every row's field, the date format and the decimal mark against
-   the sample values shown beside each column.
+1. Open **Mapping**, pick the file. Hover the banner's chips for the column names. Check the rows tagged
+   "new" and "was ..." first, then the date format and the decimal mark against the sample values. Removed
+   columns are listed dimmed under the table; if one held a required field, map the column that replaced it.
 2. Confirm. The new mapping replaces the old one for this administrator and the file is processed.
 3. Look at **Exceptions** for that file. A burst of R0 on one field means a wrong date format or decimal mark;
    a burst of R1 or R2 often means two money columns are swapped.
