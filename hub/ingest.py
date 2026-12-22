@@ -19,7 +19,7 @@ MONEY = FIELDS[4:]
 CURRENCIES = {"USD", "EUR", "GBP", "CHF", "JPY", "CAD", "AUD", "SEK", "NOK", "DKK", "SGD", "HKD"}
 QUARTER_ENDS = {(3, 31), (6, 30), (9, 30), (12, 31)}
 TOLERANCE = Decimal("1.00")
-MAX_ROWS, MAX_COLS = 50_000, 200
+MAX_ROWS, MAX_COLS, MAX_HEADER = 50_000, 200, 200  # MAX_HEADER: characters in a column name
 
 
 class TooBig(ValueError):
@@ -71,6 +71,18 @@ def norm(header: str) -> str:
     return re.sub(r"[^a-z0-9]", "", h)
 
 
+def similar(name: str, candidates: list[str], cutoff: float = 0.8) -> str | None:
+    """The candidate whose norm() is most like name (ratio >= cutoff), else None. The cheap upper bounds go first,
+    so a full ratio is only worked out when it could still win."""
+    sm, best, out = difflib.SequenceMatcher(None), cutoff, None
+    sm.set_seq2(name)  # the side SequenceMatcher indexes: set once
+    for c in candidates:
+        sm.set_seq1(norm(c))
+        if sm.real_quick_ratio() >= best and sm.quick_ratio() >= best and (r := sm.ratio()) >= best and (r > best or out is None):
+            best, out = r, c
+    return out
+
+
 def column_drift(headers: list[str], saved_headers: list[str], saved: dict, guess: dict) -> tuple[dict, dict, bool]:
     """How a file's headers differ from the ones a mapping was saved with (WO-7), compared by norm().
     saved: saved header -> target (unused headers may be absent); guess: the suggester's header -> target for the
@@ -89,8 +101,7 @@ def column_drift(headers: list[str], saved_headers: list[str], saved: dict, gues
             if by_guess:
                 a = next((a for a in free if guess.get(a) == t), None)
             else:
-                score, a = max((difflib.SequenceMatcher(None, norm(r), norm(a)).ratio(), a) for a in free)
-                a = a if score >= 0.8 else None
+                a = similar(norm(r), free)
             if a:
                 pairs[r] = a
     renamed_to = {a: target[norm(r)] for r, a in pairs.items()}
@@ -158,6 +169,8 @@ def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, d
     headers = [h for _, h in cols]
     if not headers:
         raise ValueError("The first row has no column headers.")
+    if long := next((h for h in headers if len(h) > MAX_HEADER), None):
+        raise ValueError(f"Column name too long: {long[:40]}... (over {MAX_HEADER} characters).")
     if len(set(headers)) != len(headers):
         raise ValueError("Two columns have the same header.")
     rows = [(n, {h: (r[i] if i < len(r) else None) for i, h in cols})

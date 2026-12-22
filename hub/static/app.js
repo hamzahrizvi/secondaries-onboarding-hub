@@ -315,13 +315,13 @@ function renderMapping() {
   $("#mapBy").innerHTML = sug.suggested_by === "llm" ? state("spark", "info", "Suggested by the model from the headers and 3 sample rows")
     : sug.suggested_by === "saved" ? state("tune", "info", "Carried over from the saved mapping")
     : state("cpu", "", "Suggested by the built-in matcher (no model)");
-  const was = Object.fromEntries((d?.renamed || []).map(r => [r.to, r.from]));
+  const was = new Map((d?.renamed || []).map(r => [r.to, r.from]));  // a Map: a column may be called "constructor"
   $("#mapDate").innerHTML = [...new Set([sug.date_format, ...DATE_FORMATS])].map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join("");
   $("#mapDate").value = sug.date_format; $("#mapDec").value = sug.decimal;
   const opts = sel => `<option value="">Not used</option>` + fields.map(f => `<option value="${f}" ${f === sel ? "selected" : ""}>${LABELS[f] || f}${required.includes(f) ? " *" : ""}</option>`).join("");
   $("#mapRows").innerHTML = s.headers.map((h, i) => {
     const vals = s.sample_rows.map(r => r[i]).filter(v => v !== "");
-    const tag = d?.added.includes(h) ? ` <span class="pill wait">new</span>` : was[h] ? ` <span class="pill" data-tip="Renamed from ${esc(was[h])}">was ${esc(was[h])}</span>` : "";
+    const tag = d?.added.includes(h) ? ` <span class="pill wait">new</span>` : was.has(h) ? ` <span class="pill" data-tip="Renamed from ${esc(was.get(h))}">was ${esc(was.get(h))}</span>` : "";
     return `<div class="map-row"><span class="src"><b>${esc(h)}${tag}</b><small data-tip="${esc(vals.join(" | "))}">${esc(vals.join(" · ")) || "blank"}</small></span>
       <select class="field small" data-h="${esc(h)}" aria-label="Target for ${esc(h)}">${opts(sug.mapping[h])}</select></div>`;
   }).join("") + (d?.removed || []).map(h => `<div class="map-row gone"><span class="src"><b>${esc(h)}</b><small>No longer in the file</small></span></div>`).join("");
@@ -594,10 +594,10 @@ async function loadMonitoring() {
   $("#moTiles").innerHTML = tiles.map(([k, , , d], i) => `<div class="glass tile"><span class="micro">${k}</span><span class="fig" data-n="${i}">–</span><small>${d}</small></div>`).join("");
   tiles.forEach(([, v, f], i) => { const el = $(`#moTiles .fig[data-n="${i}"]`); v == null ? el.textContent = "–" : countUp(el, v, f); });
   // one plain row per administrator: exceptions on the right, column changes (WO-7) on the second line
-  const ex = Object.fromEntries(m.exceptions_by_administrator.map(a => [a.administrator.toLowerCase(), a]));
-  const dr = Object.fromEntries(m.drift_by_administrator.map(a => [a.administrator.toLowerCase(), a]));
-  $("#moAdmins").innerHTML = [...new Set([...Object.keys(ex), ...Object.keys(dr)])].map(k => {
-    const a = ex[k], d = dr[k];
+  const ex = new Map(m.exceptions_by_administrator.map(a => [a.administrator.toLowerCase(), a]));
+  const dr = new Map(m.drift_by_administrator.map(a => [a.administrator.toLowerCase(), a]));
+  $("#moAdmins").innerHTML = [...new Set([...ex.keys(), ...dr.keys()])].map(k => {
+    const a = ex.get(k), d = dr.get(k);
     return `<div class="tr"><span class="mid"><b>${esc((a || d).administrator)}</b>${d ? `<small class="wait" data-tip="Files whose columns changed">Columns changed ${d.count === 1 ? "once" : d.count + " times"}, last ${when(d.last_at)}</small>` : ""}</span>
       ${a ? `<span class="amt" data-tip="${a.open} open, ${a.total - a.open} exceptions resolved">${a.open}<span class="dim"> / ${a.total}</span></span>` : `<span class="amt dim">–</span>`}</div>`;
   }).join("") || `<p class="empty">No exceptions or column changes yet.</p>`;

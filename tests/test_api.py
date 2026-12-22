@@ -224,7 +224,7 @@ def test_audit_chain_events_and_tamper(app, login, tmp_path):
     v = c.get("/api/audit/verify").json()
     assert v == {"ok": True, "events": len(entries) + 1, "broken_at": None}  # + bob's login, global chain
     con = sqlite3.connect(tmp_path / "hub.db")
-    con.executescript("DROP TRIGGER audit_no_update; DROP TRIGGER audit_no_delete;")  # a tamperer needs schema access
+    con.executescript("DROP TRIGGER audit_no_update; DROP TRIGGER audit_no_delete; DROP TRIGGER audit_no_replace;")  # a tamperer needs schema access
     con.execute("UPDATE audit SET payload_json = '{\"note\": \"edited\"}' WHERE id = 3")
     con.commit()
     v = c.get("/api/audit/verify").json()
@@ -235,7 +235,7 @@ def test_audit_detects_removed_tail(login, tmp_path):
     c = login()
     load(c, csv_bytes(GOOD))
     con = sqlite3.connect(tmp_path / "hub.db")
-    con.executescript("DROP TRIGGER audit_no_update; DROP TRIGGER audit_no_delete;")  # a tamperer needs schema access
+    con.executescript("DROP TRIGGER audit_no_update; DROP TRIGGER audit_no_delete; DROP TRIGGER audit_no_replace;")  # a tamperer needs schema access
     last = con.execute("SELECT max(id) FROM audit").fetchone()[0]
     con.execute("DELETE FROM audit WHERE id = ?", (last,))
     con.commit()

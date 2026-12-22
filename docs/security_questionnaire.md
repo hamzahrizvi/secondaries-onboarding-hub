@@ -55,8 +55,9 @@ Short answers to what a bank's vendor review usually asks, for this version of t
     itself logged. Each entry's hash covers its id, its content, its request id and the previous entry's hash, and ids must run
     without gaps, so an edited entry or a deleted one (including the newest, even after later writes) is
     detected by `GET /api/audit/verify`. Clients see only their own entries; only an admin sees the size of
-    the global chain. The database refuses any UPDATE or DELETE on the audit table (triggers), so editing it
-    takes a schema change first. It is still tamper-evident, not tamper-proof: someone who can change the
+    the global chain. The database refuses any UPDATE or DELETE on the audit table, and any insert onto an
+    existing entry's id (which is how INSERT OR REPLACE would rewrite one), with triggers, so editing it takes a
+    schema change first. It is still tamper-evident, not tamper-proof: someone who can change the
     database schema could drop the triggers and rewrite the whole chain, and the latest hash is not yet
     published anywhere outside the app.
 13. **How are webhooks secured?** Each webhook gets its own random secret, shown once; every POST carries an
@@ -74,7 +75,7 @@ Short answers to what a bank's vendor review usually asks, for this version of t
     delivery can be replayed to the receiver; receivers should de-duplicate on `statement_id`.
 14. **How are uploads handled?** .csv and .xlsx only, 5 MB cap, read with the stdlib csv module and openpyxl in
     read-only mode (no macros run). A spreadsheet's own size declaration is ignored; at most 200 columns and
-    50,000 rows are read, and anything over that, an unreadable file or an oversized CSV field is refused with
+    50,000 rows are read, a column name may be up to 200 characters, and anything over that, an unreadable file or an oversized CSV field is refused with
     422. Before an .xlsx is opened, the sizes its zip members declare are added up: over 5 MB unpacked is
     refused with 413 (a capital account statement is a few hundred rows; Python's zip reader never inflates a
     member past its declared size), and a damaged zip with 422. A file near that limit parses in under a

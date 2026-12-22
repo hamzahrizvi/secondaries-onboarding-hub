@@ -128,7 +128,9 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 Every response carries `X-Request-ID`; errors are `{"detail", "request_id"}` with `detail` a plain sentence
 ("Add a note."); a body that fails validation also carries the raw `errors` list. Uploads, mapping confirms and
 approvals answer 423 while intake is paused (requests already under way finish), an .xlsx that unpacks to more
-than 5 MB answers 413, and a file with headers but no data rows answers 422.
+than 5 MB answers 413, and a file with headers but no data rows, or a column name over 200 characters,
+answers 422. The audit entry and webhook post for column drift list at most 50 names per list, with
+`"truncated": true` and the full `counts` when cut; the statement itself keeps every name.
 
 API docs (`/docs`, `/redoc`, `/openapi.json`) are served only with dev sign-in (`HUB_DEV_LOGIN=1`); a
 production deployment has none.

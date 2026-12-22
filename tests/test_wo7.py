@@ -222,8 +222,61 @@ def test_audit_rows_cannot_be_updated_or_deleted(login, app):
     first(load_c)
     con = app.state.con
     with app.state.lock:
-        for sql in ("UPDATE audit SET actor = 'user:someone' WHERE id = 1", "DELETE FROM audit WHERE id = 1"):
+        row = con.execute("SELECT * FROM audit WHERE id = 1").fetchone()
+        replace = ("INSERT OR REPLACE INTO audit (id, ts, tenant, actor, type, payload_json, prev_hash, hash, request_id) "
+                   f"VALUES (1, '{row['ts']}', '{row['tenant']}', 'user:someone', '{row['type']}', '{{}}', '{row['prev_hash']}', "
+                   f"'{row['hash']}', NULL)")  # REPLACE's delete fires no DELETE trigger: the insert trigger stops it
+        for sql in ("UPDATE audit SET actor = 'user:someone' WHERE id = 1", "DELETE FROM audit WHERE id = 1", replace):
             with pytest.raises(sqlite3.DatabaseError, match="append-only"):
                 con.execute(sql)
         con.rollback()
     assert load_c.get("/api/audit/verify").json()["ok"] is True
+
+
+# ---- Security review of 9a93724: long headers ----
+def test_header_over_200_characters_is_refused_fast(login):
+    import time
+    c = login()
+    t = time.perf_counter()
+    r = upload(c, csv_bytes(GOOD, head=HEAD[:-1] + ["x" * 201]))
+    assert time.perf_counter() - t < 1.0
+    assert r.status_code == 422 and r.json()["detail"].startswith("Column name too long: xxxx") and "over 200 characters" in r.json()["detail"]
+    assert [e["type"] for e in c.get("/api/audit").json()].count("upload_rejected") == 1
+    assert upload(c, csv_bytes(GOOD, head=HEAD[:-1] + ["y" * 200])).status_code == 201  # 200 is allowed
+
+
+def test_two_hundred_long_drifted_headers_stay_fast_and_small(login, app):
+    import time
+    adm, c = login(user="ad", role="admin"), login()
+    long = lambda tag, i: f"{tag} column {i:03d} ".ljust(200, "a")  # alike on purpose: the costly case for similarity
+    old, new = [long("Old", i) for i in range(200)], [long("New", i) for i in range(200)]
+    filler = ["0"] * (200 - len(GOOD))
+    first(c, old, GOOD + filler, mapping=dict(zip(old, upload_targets())))  # the first 13 carry HEAD's fields
+    adm.post("/api/webhooks", json={"url": "http://receiver.test/h"})
+    t = time.perf_counter()
+    j = drifted(c, new, Q2 + filler)
+    assert time.perf_counter() - t < 2.0
+    d = j["drift"]  # the API keeps every name
+    assert len(d["renamed"]) == len(HEAD) and len(d["added"]) == len(d["removed"]) == 200 - len(HEAD)
+    wait_webhooks(app)
+    body = json.loads(app.state.sent[-1][1])
+    e = next(e for e in c.get("/api/audit").json() if e["type"] == "column_drift")["payload"]
+    for out in (body, e):  # the webhook and the audit entry carry 50 of each, and the real counts
+        assert len(out["added"]) == len(out["removed"]) == 50 and out["added"] == d["added"][:50]
+        assert out["truncated"] is True and out["counts"] == {"added": 187, "removed": 187, "renamed": 13}
+    assert len(app.state.sent[-1][1]) < 40_000
+
+
+def upload_targets():
+    """Targets the heuristic gives HEAD, in order (all required ones included)."""
+    from hub import ingest
+    return list(ingest.heuristic_suggest(HEAD, [])["mapping"].values())
+
+
+def test_small_drift_is_not_marked_truncated(login, app):
+    adm, c = login(user="ad", role="admin"), login()
+    first(c)
+    adm.post("/api/webhooks", json={"url": "http://receiver.test/h"})
+    drifted(c, HEAD + ["Notes"], Q2 + ["n"])
+    wait_webhooks(app)
+    assert "truncated" not in json.loads(app.state.sent[-1][1]) and "counts" not in json.loads(app.state.sent[-1][1])

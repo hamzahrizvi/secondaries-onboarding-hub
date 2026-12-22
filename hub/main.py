@@ -99,6 +99,9 @@ CREATE TABLE IF NOT EXISTS bids (
 -- the audit log is append-only in the database itself: editing it takes a schema change first (WO-7)
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'The audit log is append-only.'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'The audit log is append-only.'); END;
+-- INSERT OR REPLACE deletes the old row without firing DELETE triggers: refuse an insert onto an existing id
+CREATE TRIGGER IF NOT EXISTS audit_no_replace BEFORE INSERT ON audit WHEN EXISTS (SELECT 1 FROM audit WHERE id = NEW.id)
+  BEGIN SELECT RAISE(ABORT, 'The audit log is append-only.'); END;
 CREATE TABLE IF NOT EXISTS held_hooks (
   id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, actor TEXT NOT NULL, statement_id INTEGER NOT NULL,
   body BLOB NOT NULL, request_id TEXT, webhook_id INTEGER);
@@ -567,6 +570,18 @@ def processed(request: Request, con, u: dict, st, checked: list, how: str) -> di
     return {"id": st["id"], "status": "processed", "positions": npos, "exceptions": nexc, "duplicate_file": False}
 
 
+DRIFT_NAMES = 50
+
+
+def short(drift: dict) -> dict:
+    """Drift with each list cut to DRIFT_NAMES; when anything was cut, "truncated": true and the full "counts"."""
+    lists = ("added", "removed", "renamed")
+    out = drift | {k: drift[k][:DRIFT_NAMES] for k in lists}
+    if any(len(drift[k]) > DRIFT_NAMES for k in lists):
+        out |= {"truncated": True, "counts": {k: len(drift[k]) for k in lists}}
+    return out
+
+
 def drift_by_administrator(con, tenant: str) -> list[dict]:
     """Column-drift alerts per administrator, from the audit log: most first."""
     by = {}
@@ -812,9 +827,9 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             con.execute("UPDATE statements SET suggestion_json = ?, drift_json = ? WHERE id = ?",
                         (json.dumps(suggestion), json.dumps(drift) if drift else None, st["id"]))
             audit.log(con, u["tenant"], actor(u), "mapping_suggested", {"statement_id": st["id"], "suggestion": suggestion})
-            if drift:
-                audit.log(con, u["tenant"], actor(u), "column_drift", {"statement_id": st["id"]} | drift)
-                announce(request, con, u, st["id"], {"event": "statement.drift", "statement_id": st["id"], "tenant": u["tenant"]} | drift)
+            if drift:  # the API keeps every name; the audit entry and the webhook carry the first DRIFT_NAMES of each
+                audit.log(con, u["tenant"], actor(u), "column_drift", {"statement_id": st["id"]} | short(drift))
+                announce(request, con, u, st["id"], {"event": "statement.drift", "statement_id": st["id"], "tenant": u["tenant"]} | short(drift))
             st = con.execute("SELECT * FROM statements WHERE id = ?", (st["id"],)).fetchone()
         return JSONResponse(statement_view(st) | {"duplicate_file": False}, status_code=201)
 
