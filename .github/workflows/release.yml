@@ -1,0 +1,57 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      azure: ${{ steps.azure.outputs.configured }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: push
+        name: Build and push to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/secondaries-onboarding-hub"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$repo:sha-${GITHUB_SHA::12}" -t "$repo:${GITHUB_REF_NAME//\//-}" .
+          docker push --all-tags "$repo"
+          echo "image=$repo:sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "Pushed $repo:sha-${GITHUB_SHA::12}" >> "$GITHUB_STEP_SUMMARY"
+      # Secrets cannot be read in a job-level `if`; this output lets deploy be skipped (not failed) without them.
+      - id: azure
+        run: echo "configured=${{ secrets.AZURE_CREDENTIALS != '' }}" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: image
+    if: needs.image.outputs.azure == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+      - id: deploy
+        uses: azure/arm-deploy@v2
+        with:
+          subscriptionId: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          resourceGroupName: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          template: infra/main.bicep
+          parameters: >-
+            image=${{ needs.image.outputs.image }}
+            sessionSecret=${{ secrets.HUB_SESSION_SECRET }}
+            oidcIssuer=${{ secrets.OIDC_ISSUER }}
+            oidcClientId=${{ secrets.OIDC_CLIENT_ID }}
+            oidcClientSecret=${{ secrets.OIDC_CLIENT_SECRET }}
+            oidcTenantClaim=${{ secrets.OIDC_TENANT_CLAIM }}
+      - run: echo "Hub URL ${{ steps.deploy.outputs.url }}" >> "$GITHUB_STEP_SUMMARY"

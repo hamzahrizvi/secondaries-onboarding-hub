@@ -106,6 +106,7 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 
 | Route | Role | Does |
 |---|---|---|
+| `GET /healthz` | | `{"ok": true}`, no sign-in (container health check) |
 | `POST /auth/dev-login`, `GET /auth/me`, `POST /auth/logout` | | session |
 | `GET /auth/login`, `GET /auth/callback` | | SSO |
 | `GET /api/schema` | any | target fields |
@@ -153,6 +154,21 @@ forward move between pages.
 
 See `docs/sso_setup.md` for Microsoft Entra ID and Auth0.
 
+## Deploy
+
+Container: `docker build -t hub .` then run with `HUB_SESSION_SECRET` and the `OIDC_*` settings and a volume at
+`/data`. Azure Container Apps: `infra/main.bicep` via `.github/workflows/release.yml`, one-time steps in
+`docs/deploy_azure.md`.
+
+## Verified
+
+- CI (`.github/workflows/ci.yml`) runs the test suite and builds the container: it starts it with a `/data`
+  volume, waits for the health check, checks `/healthz` and the CSP header on `/`, a non-root user, and no
+  `.env`, `tests/` or `.git` in the image.
+- SSO is tested end to end against node-oidc-provider, a real OpenID Certified provider, in CI. Entra ID and
+  Auth0 themselves have not been tested.
+- The Azure template and release workflow are written, not yet deployed.
+
 ## Tests
 
 ```
@@ -160,6 +176,7 @@ See `docs/sso_setup.md` for Microsoft Entra ID and Auth0.
 .venv/Scripts/python -m pytest -q
 ```
 
+The real-provider SSO test needs Node: `cd tests/idp && npm ci` once (it skips locally without it).
 `requirements.txt` is runtime only; `requirements-dev.txt` adds pytest and Playwright. The browser tests in
 `tests/test_ui_tabs.py` drive the installed Edge (same profile folder as the demo below) and skip when Playwright
 or Edge is missing.

@@ -1,0 +1,11 @@
+.git
+.venv
+.env
+**/*.db
+tests
+docs/screens
+demo
+scripts
+**/__pycache__
+.pytest_cache
+uv.log
