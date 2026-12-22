@@ -153,6 +153,19 @@ def main() -> None:
                 pg.locator(".toast.ok", has_text="Saved and loaded").last.wait_for()
                 pause(3)
 
+                # Harrowgate sends PDF statements: each label/value line becomes a column with its value as the sample
+                pg.click('nav .tab[data-t="upload"]')
+                pg.wait_for_selector("section#t-upload.on")
+                pg.fill("#upForm [name=administrator]", "Harrowgate Partners")
+                pg.set_input_files("#upForm [name=file]", str(SAMPLES / "harrowgate_partners_2026Q2_statement.pdf"))
+                pause(2)
+                pg.click("#upForm button")
+                pg.wait_for_selector("section#t-mapping.on #mapRows select")
+                pause(4)
+                hold(pg, "#mapGo")
+                pg.locator(".toast.ok", has_text="Saved and loaded").last.wait_for()
+                pause(3)
+
                 for tab, wait in (("portfolio", 6), ("exceptions", 4)):
                     pg.click(f'nav .tab[data-t="{tab}"]')
                     pg.wait_for_selector(f"section#t-{tab}.on")
@@ -166,6 +179,18 @@ def main() -> None:
                         pg.locator("#sheetBody .src-grid").evaluate("el => el.scrollTo({left: 400, behavior: 'smooth'})")
                         pause(3)
                         pg.keyboard.press("Escape")
+                        pause(1.5)
+                        # a figure from the PDF: the page itself, the value boxed; picking a field moves the box
+                        pg.locator("#sheet").wait_for(state="hidden")
+                        pg.locator("#pfRows button[data-pid]", has_text="Harrowgate").first.click()
+                        pg.wait_for_selector("#sheet[open] .src-page img")
+                        pause(3.5)
+                        pg.click("#sheetBody .src-list [data-f=fund_name]")
+                        pause(2.5)
+                        pg.click("#sheetBody .src-list [data-f=nav]")
+                        pause(2.5)
+                        pg.keyboard.press("Escape")
+                        pg.locator("#sheet").wait_for(state="hidden")
                         pause(1.5)
                 pg.locator("#exRows input").first.fill("Administrator confirmed the NAV; corrected file to follow")
                 pause(2)

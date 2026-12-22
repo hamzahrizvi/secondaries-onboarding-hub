@@ -226,7 +226,7 @@ def test_verify_global_count_only_for_admin(login):
 
 def test_rejected_uploads_and_logout_are_audited(login):
     c = login()
-    assert upload(c, b"x", name="a.pdf").status_code == 415
+    assert upload(c, b"x", name="a.txt").status_code == 415
     assert upload(c, b"a" * (5 * 1024 * 1024 + 1)).status_code == 413
     assert c.post("/api/statements", files={"file": ("s.csv", b"a\n1\n")}).status_code == 422
     rejected = [e["payload"] for e in c.get("/api/audit").json() if e["type"] == "upload_rejected"]

@@ -463,15 +463,43 @@ async function openSource(kind, id, sid) {
       return `<td class="${f ? (failed(f) ? "bad" : "mapped") : ""}">${f ? `<small>${esc(LABELS[f] || f)}</small>` : ""}${v == null ? "" : esc(v)}</td>`;
     }).join("")}</tr>`;
   }).join("");
+  const pdf = !!s.page_sizes, statement = pdf && s.context.columns.every(c => c.column === null);
   body.innerHTML = `<div class="kv"><span>File</span><b>${esc(s.filename)}</b></div><div class="kv"><span>Administrator</span><b>${esc(s.administrator)}</b></div>
-    ${s.sheet ? `<div class="kv"><span>Sheet</span><b>${esc(s.sheet)}</b></div>` : ""}<div class="kv"><span>Row</span><b>${s.source_row}</b></div>
+    ${pdf ? `<div class="kv"><span>Found at</span><b id="srcAt"></b></div>` : s.sheet ? `<div class="kv"><span>Sheet</span><b>${esc(s.sheet)}</b></div>` : ""}
+    <div class="kv"><span>${statement ? "Statement" : "Row"}</span><b>${s.source_row}</b></div>
     ${exc ? `<p class="msg">${s.problems.map(p => esc(p[1])).join(" ")}</p>` : ""}
-    <div class="src-grid" tabindex="0" role="region" aria-label="Rows ${s.context.rows[0].source_row} to ${s.context.rows.at(-1).source_row} of the file"><table>${head}${rows}</table></div>
-    <div class="src-list"><div class="thead"><span>Field</span><span>Cell</span><span>File says</span><span>Loaded as</span></div>
-    ${Object.entries(s.fields).map(([f, x]) => `<div class="${failed(f) ? "bad" : ""}"><span>${esc(LABELS[f] || f)}</span><span class="mono" data-tip="${esc(x.header)}">${esc(x.cell)}</span>
+    ${pdf ? `<div class="src-page" tabindex="0" role="region" aria-label="The PDF page"><div><img id="srcImg" alt=""><mark id="srcBox"></mark></div></div>`
+      : `<div class="src-grid" tabindex="0" role="region" aria-label="Rows ${s.context.rows[0].source_row} to ${s.context.rows.at(-1).source_row} of the file"><table>${head}${rows}</table></div>`}
+    <div class="src-list${pdf ? " pdf" : ""}"><div class="thead"><span>Field</span><span>${pdf ? "Where" : "Cell"}</span><span>File says</span><span>Loaded as</span></div>
+    ${Object.entries(s.fields).map(([f, x]) => `<div class="${failed(f) ? "bad" : ""}"${pdf ? ` data-f="${esc(f)}" tabindex="0" role="button"` : ""}><span>${esc(LABELS[f] || f)}</span><span class="mono" data-tip="${esc(x.header)}">${esc(x.cell)}</span>
       <span>${x.raw === "" ? `<i class="dim">blank</i>` : esc(x.raw)}</span><span>${x.value == null ? (failed(f) ? "did not load" : "–") : esc(x.value)}</span></div>`).join("")}</div>
     <a class="btn white small full" href="/api/statements/${s.statement_id}/file" download>${ic("export")}Download original</a>`;
   drawIcons(body);
+  if (!pdf) return;
+  // WO-9: the page as an image with the value's box on it; picking a field moves the box (and the page)
+  const fields = Object.keys(s.fields).filter(f => s.fields[f].page);
+  const show = f => {
+    const x = s.fields[f], [w, h] = s.page_sizes[x.page], img = $("#srcImg"), box = $("#srcBox"), [x0, top, x1, bottom] = x.bbox;
+    const src = `/api/statements/${s.statement_id}/pages/${x.page}.png`;
+    if (img.getAttribute("src") !== src) { img.src = src; img.alt = `Page ${x.page} of ${s.filename}`; }
+    const pad = 2, pct = (v, of) => `${(v / of * 100).toFixed(3)}%`;
+    box.style.setProperty("left", pct(x0 - pad, w)); box.style.setProperty("top", pct(top - pad, h));
+    box.style.setProperty("width", pct(x1 - x0 + 2 * pad, w)); box.style.setProperty("height", pct(bottom - top + 2 * pad, h));
+    box.classList.toggle("bad", failed(f));
+    const m = /^p(\d+):(?:r(\d+)c\d+|(\d+))$/.exec(x.cell || "");
+    $("#srcAt").textContent = !m ? `Page ${x.page}` : m[3] ? `Page ${m[1]}, line ${m[3]}` : `Page ${m[1]}, row ${m[2]}, column ${x.column}`;
+    body.querySelectorAll(".src-list [data-f]").forEach(d => d.classList.toggle("on", d.dataset.f === f));
+    const view = box.closest(".src-page"), scroll = () => view.scrollTo({  // only the page view scrolls, never the panel
+      top: box.offsetTop + box.offsetHeight / 2 - view.clientHeight / 2, left: box.offsetLeft + box.offsetWidth / 2 - view.clientWidth / 2, behavior: "smooth"});
+    img.complete && img.naturalWidth ? scroll() : img.addEventListener("load", scroll, {once: true});
+  };
+  body.querySelectorAll(".src-list [data-f]").forEach(d => {
+    if (!s.fields[d.dataset.f].page) return;
+    d.onclick = () => show(d.dataset.f);
+    d.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); show(d.dataset.f); } };  // a false return would swallow Escape
+  });
+  const first = fields.find(failed) || (fields.includes("nav") ? "nav" : fields[0]);
+  if (first) show(first);
 }
 
 // Pricing: roll NAV forward from a reference date to closing, then price bids as % of that NAV
@@ -753,7 +781,7 @@ $("#moreBtn").onclick = more; $("#meBtn").onclick = more;
 
 // ---- About and a short tour of the flow ----
 const TOUR = [
-  ["upload", "Add a file", "Pick who sent it and drop the .csv or .xlsx. A layout seen before loads straight away."],
+  ["upload", "Add a file", "Pick who sent it and drop the .csv, .xlsx or .pdf. A layout seen before loads straight away."],
   ["mapping", "Match the columns once", "Each column gets a target, suggested by the model or the built-in matcher. Hold Confirm to save it for next time."],
   ["exceptions", "Fix what failed", "Rows that broke a rule wait here with the reason. Resolve each with a note."],
   ["portfolio", "Clean positions", "Only rows that passed every check: the latest per fund and LP, totals per currency."],

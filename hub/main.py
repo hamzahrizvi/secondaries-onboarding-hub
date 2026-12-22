@@ -26,7 +26,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -442,22 +442,34 @@ def source_view(st, g: dict, src: int, values: dict) -> dict:
     used, named = json.loads(st["processed_json"]), dict(g["columns"])
     index = {h: i for i, h in named.items()}
     cols = [(i, named.get(i, "")) for i in range(max(named) + 1)]  # blank-header columns too, so letters line up
-    k = next(j for j, (s, _) in enumerate(g["rows"]) if s == src)
+    k = next((j for j, (s, _) in enumerate(g["rows"]) if s == src), None)
+    if k is None:
+        raise HTTPException(404, "Source row not found in the stored file.")
     cell = lambda r, i: ingest.text(r[i]) if i < len(r) else ""
     row, letter = g["rows"][k][1], get_column_letter
     by_field = {t: h for h, t in used["mapping"].items() if t and h in index}
-    fields = {}
+    pdf, where = g.get("kind"), g.get("where", {}).get(src, {})  # WO-9: a PDF's cells are page positions
+    fields, sheet = {}, g["sheet"]
     for f in ingest.FIELDS:  # schema order; only the fields this statement mapped
         if f in by_field:
             h, i = by_field[f], index[by_field[f]]
             raw = cell(row, i)
             fields[f] = {"cell": f"{letter(i + 1)}{src}", "column": letter(i + 1), "header": h, "raw": raw,
                          "value": values.get(f) if raw != "" else None}
-    return {"statement_id": st["id"], "filename": st["filename"], "administrator": st["administrator"], "sheet": g["sheet"],
-            "source_row": src, "fields": fields,
-            "context": {"columns": [{"column": letter(i + 1), "header": h} for i, h in cols],
-                        "rows": [{"source_row": s, "cells": [cell(r, i) or None for i, _ in cols]}
-                                 for s, r in g["rows"][max(0, k - 2):k + 3]]}}
+            if pdf:
+                page, ref, box = where.get(i, (None, None, None))
+                fields[f] |= {"cell": ref, "page": page, "bbox": box} | ({"column": None} if pdf == "statement" else {})
+    if pdf:
+        pages = [p for p, _, _ in where.values()]
+        sheet = f"Page {next((x['page'] for x in fields.values() if x['page']), pages[0] if pages else 1)}"
+    ctx = [(s, r) for s, r in g["rows"][max(0, k - 2):k + 3]] if pdf != "statement" else [(src, row)]
+    out = {"statement_id": st["id"], "filename": st["filename"], "administrator": st["administrator"], "sheet": sheet,
+           "source_row": src, "fields": fields,
+           "context": {"columns": [{"column": None if pdf == "statement" else letter(i + 1), "header": h} for i, h in cols],
+                       "rows": [{"source_row": s, "cells": [cell(r, i) or None for i, _ in cols]} for s, r in ctx]}}
+    if pdf:  # the Source panel scales each value's box onto the page image
+        out["page_sizes"] = {str(p): g["page_sizes"][p] for p in sorted({x["page"] for x in fields.values() if x["page"]})}
+    return out
 
 
 # ---- core ----
@@ -796,8 +808,8 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             reject(423, "Intake is paused for this client. An admin can resume it in Settings.")
         if file is None:
             reject(422, "file is required.")
-        if not name.lower().endswith((".csv", ".xlsx")):
-            reject(415, "Upload a .csv or .xlsx file.")
+        if not name.lower().endswith((".csv", ".xlsx", ".pdf")):
+            reject(415, "Upload a .csv, .xlsx or .pdf file.")
         # ponytail: the multipart body is spooled before this check; cap request size at the proxy as well
         data = file.file.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
@@ -815,7 +827,10 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             if unzipped > MAX_UNZIPPED:
                 reject(413, "The .xlsx file unpacks to more than 5 MB. A capital account statement is a few hundred rows.")
         try:
-            headers, rows = ingest.read_table(data, name)
+            if name.lower().endswith(".pdf"):  # WO-9: a PDF gets a wall-clock limit
+                headers, rows = ingest.within(ingest.PDF_SECONDS, ingest.read_table, data, name)
+            else:
+                headers, rows = ingest.read_table(data, name)
         except ValueError as e:
             reject(422, str(e))
         if not rows:
@@ -883,8 +898,20 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         st = owned(con, "statements", sid, u["tenant"])  # any role of the client; a discarded file too
         audit.log(con, u["tenant"], actor(u), "file_downloaded", {"statement_id": st["id"], "filename": st["filename"]})
         safe = re.sub(r"[^A-Za-z0-9._ -]", "_", st["filename"]).strip(" .") or "statement"
+        # filename* (RFC 6266) keeps a non-ASCII name; quote() leaves no quote, semicolon or line break in it
         return Response(st["content"], media_type="application/octet-stream",
-                        headers={"Content-Disposition": f'attachment; filename="{safe}"', "X-Content-Type-Options": "nosniff"})
+                        headers={"Content-Disposition": f'attachment; filename="{safe}"; filename*=UTF-8\'\'{quote(st["filename"], safe="")}',
+                                 "X-Content-Type-Options": "nosniff"})
+
+    @app.get("/api/statements/{sid}/pages/{n}.png")
+    def statement_page(sid: str, n: str, request: Request, u: dict = Depends(who)):
+        with tx(request.app) as con:
+            st = owned(con, "statements", sid, u["tenant"])
+        pdf = st["filename"].lower().endswith(".pdf") and n.isdigit() and len(n) < 4
+        png = ingest.pdf_page_png(st["content"], int(n)) if pdf else None  # rendered outside the lock
+        if png is None:
+            raise HTTPException(404, "Not found.")
+        return Response(png, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"})
 
     def source_of(request: Request, table: str, oid: str, u: dict) -> tuple:
         """(row, statement, file grid) for a position or an exception of this client; the file is read outside the lock."""
@@ -904,7 +931,9 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     def exception_source(eid: str, request: Request, u: dict = Depends(who)):
         row, st, g = source_of(request, "exceptions", eid, u)
         used = json.loads(st["processed_json"])
-        cells = dict(next(c for _, c, s in ingest.read_table(st["content"], st["filename"])[1] if s == row["source_row"]))
+        cells = next((c for _, c, s in ingest.read_table(st["content"], st["filename"])[1] if s == row["source_row"]), None)
+        if cells is None:
+            raise HTTPException(404, "Source row not found in the stored file.")
         v, _ = ingest.check_row(cells, used["mapping"], used["date_format"], used["decimal"])
         values = {f: x.isoformat() if f == "as_of_date" else ingest.money_str(x) if f in ingest.MONEY else x for f, x in v.items()}
         return ({"exception_id": row["id"]} | source_view(st, g, row["source_row"], values)

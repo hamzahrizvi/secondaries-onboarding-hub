@@ -168,7 +168,8 @@ def test_download_original(login):
     r = c.get(f"/api/statements/{s['id']}/file")
     assert r.status_code == 200 and r.content == data
     assert r.headers["content-type"] == "application/octet-stream" and r.headers["x-content-type-options"] == "nosniff"
-    assert r.headers["content-disposition"] == 'attachment; filename="Q2 statement _final_.csv"'
+    assert r.headers["content-disposition"] == ('attachment; filename="Q2 statement _final_.csv"; '
+                                                "filename*=UTF-8''Q2%20statement%20%28final%29.csv")  # WO-9 added filename*
     e = [e for e in c.get("/api/audit").json() if e["type"] == "file_downloaded"]
     assert [x["payload"] for x in e] == [{"statement_id": s["id"], "filename": "Q2 statement (final).csv"}]
     w = upload(c, csv_bytes(GOOD, head=HEAD[:-1] + ["Other"]), name="mistake.csv", administrator="Other Admin").json()

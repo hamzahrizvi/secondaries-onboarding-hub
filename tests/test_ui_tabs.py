@@ -324,3 +324,43 @@ def test_source_panel_from_portfolio_exceptions_and_pricing(page):
     pg.locator("#sheetBody .kv", has_text="Row").wait_for()
     assert "larchwick_fund_services_2026Q2.csv" in pg.text_content("#sheetBody")
     assert [e for e in pg.errors if "status of 422" not in e] == []
+
+
+def test_pdf_upload_mapping_and_source_page(page):
+    """WO-9: a statement PDF goes through the upload control, its labels show on Mapping with their values, and the
+    Source panel shows the page image with the value's box, moving it when another field is picked."""
+    pg = page
+    pg.goto(pg.base + "/")
+    sign_in(pg)
+    on(pg, "upload")
+    assert pg.get_attribute("#upForm [name=file]", "accept") == ".csv,.xlsx,.pdf"
+    pg.fill("#upForm [name=administrator]", "Harrowgate Partners")
+    pg.set_input_files("#upForm [name=file]", str(SAMPLE / "harrowgate_partners_2026Q2_statement.pdf"))
+    pg.click("#upForm button")
+    on(pg, "mapping")
+    row = pg.locator(".map-row", has_text="Ending Capital Balance")
+    assert "USD 14,625,000.00" in row.text_content()
+    assert pg.evaluate("document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth")
+    pg.focus("#mapGo")  # hold to confirm
+    pg.keyboard.down(" ")
+    pg.wait_for_timeout(1300)
+    pg.keyboard.up(" ")
+    pg.locator(".toast.ok", has_text="Saved and loaded").last.wait_for()
+    pg.click('nav .tab[data-t="portfolio"]')
+    on(pg, "portfolio")
+    pg.click("#pfRows button[data-pid] >> nth=0")
+    pg.wait_for_selector("#sheet[open].drawer .src-page img")
+    pg.wait_for_function("() => document.querySelector('#srcImg').complete && document.querySelector('#srcImg').naturalWidth > 0")
+    assert pg.text_content("#srcAt") == "Page 1, line 16"
+    assert pg.locator("#sheetBody .src-grid").count() == 0
+    box = lambda: pg.evaluate("(() => { const b = srcBox.getBoundingClientRect(), i = srcImg.getBoundingClientRect();"
+                              " return [b.width, b.height, b.left - i.left, b.top - i.top, i.width]; })()")
+    w, h, x, y, iw = box()
+    assert 0 < w < iw / 3 and 0 < h < 40 and x > iw / 2  # a small box on the right-aligned figure
+    pg.click("#sheetBody .src-list [data-f=fund_name]")
+    assert pg.text_content("#srcAt") == "Page 1, line 3"
+    pg.wait_for_function(f"() => srcBox.getBoundingClientRect().top - srcImg.getBoundingClientRect().top < {y - 50}")
+    assert pg.evaluate("document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth")
+    pg.keyboard.press("Escape")  # with focus on a field row, Escape still closes the panel
+    pg.locator("#sheet").wait_for(state="hidden")
+    assert pg.errors == []

@@ -141,6 +141,8 @@ def grid(data: bytes, filename: str) -> dict:
                 raise TooBig(f"The file has more than {MAX_ROWS} rows.")
         return out
 
+    if filename.lower().endswith(".pdf"):
+        return pdf_grid(data)
     sheet = None
     if filename.lower().endswith(".xlsx"):
         try:
@@ -170,15 +172,164 @@ def grid(data: bytes, filename: str) -> dict:
     if top is None:
         raise ValueError("The file is empty.")
     cols = [(i, text(h)) for i, h in enumerate(raw[top]) if text(h)]
-    headers = [h for _, h in cols]
+    check_headers([h for _, h in cols])
+    return {"sheet": sheet, "header_row": top + 1, "columns": cols,
+            "rows": [(i + 1, r) for i, r in enumerate(raw) if i > top and not blank(r)]}
+
+
+def check_headers(headers: list[str]) -> None:
     if not headers:
         raise ValueError("The first row has no column headers.")
     if long := next((h for h in headers if len(h) > MAX_HEADER), None):
         raise ValueError(f"Column name too long: {long[:40]}... (over {MAX_HEADER} characters).")
     if len(set(headers)) != len(headers):
         raise ValueError("Two columns have the same header.")
-    return {"sheet": sheet, "header_row": top + 1, "columns": cols,
-            "rows": [(i + 1, r) for i, r in enumerate(raw) if i > top and not blank(r)]}
+
+
+# ---- PDF statements (WO-9) ----
+
+PDF_PAGES, PDF_SECONDS, PDF_MIN_CHARS = 50, 10, 20
+_CUR = "|".join(sorted(CURRENCIES)) + "|[$€£¥]"
+_NUM = r"\d{1,3}(?:[,.'’ \u00a0]?\d{3})*(?:[.,]\d+)?"
+_MONEY_END = re.compile(rf"(?:^|(?<=\s))((?:(?:{_CUR})\s?)?-?\(?-?(?:(?:{_CUR})\s?)?{_NUM}\)?(?:\s?(?:{_CUR}))?)$")
+_MON = r"(?:jan|feb|m[aä]r|apr|ma[iy]|jun|jul|aug|sep|o[ck]t|nov|de[cz])[a-zä]*\.?"
+_DATE_END = re.compile(rf"(?:^|(?<=\s))(\d{{1,2}}[ -]{_MON}[ -]\d{{4}}|{_MON} \d{{1,2}}, ?\d{{4}}|\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}"
+                       r"|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})$", re.I)
+
+
+def pdf_pair(line: str) -> tuple[str, str] | None:
+    """(label, value) when a statement line ends in a value: the text after the first colon, else a date, else a money
+    amount. The label loses its colon and trailing leader dots."""
+    if ":" in line and (v := line.split(":", 1)[1].strip()):
+        label = line.split(":", 1)[0]
+    elif m := _DATE_END.search(line) or _MONEY_END.search(line):
+        label, v = line[:m.start()], m.group(1)
+    else:
+        return None
+    label = " ".join(label.rstrip(" .:·…_").split())
+    return (label, v) if label else None
+
+
+def _box(b) -> list[float] | None:
+    return [round(float(x), 1) for x in b] if b else None
+
+
+def _clean(c) -> str:
+    return " ".join(str(c or "").split())
+
+
+def pdf_grid(data: bytes) -> dict:
+    """A PDF as a grid. Table PDFs: the first table on a page whose first row has 4+ non-empty cells; later pages'
+    tables with the same header are appended. Otherwise statement PDFs: label/value lines, one row per statement.
+    Extra keys: "kind" ("table" or "statement"), "where" {source row: {column index: (page, cell, bbox)}} and
+    "page_sizes" {page: [width, height]}. Rows are numbered from 1 (header_row 0). ValueError when refused."""
+    import pdfplumber
+    from pdfminer.pdfdocument import PDFPasswordIncorrect
+    if b"%PDF-" not in data[:1024]:
+        raise ValueError("Could not read the .pdf file.")
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            if pdf.doc.encryption:
+                raise ValueError("The PDF is password-protected.")
+            if len(pdf.pages) > PDF_PAGES:
+                raise ValueError(f"The PDF has more than {PDF_PAGES} pages.")
+            if sum(not ch["text"].isspace() for p in pdf.pages for ch in p.chars) < PDF_MIN_CHARS:
+                raise ValueError("The PDF has no text layer (scanned?). Send a text PDF, CSV or Excel.")
+            sizes = {n: [round(float(p.width), 1), round(float(p.height), 1)] for n, p in enumerate(pdf.pages, 1)}
+            g = _pdf_table(pdf.pages) or _pdf_statements(pdf.pages)
+    except ValueError:
+        raise
+    except Exception as e:
+        if e.args and isinstance(e.args[0], PDFPasswordIncorrect):
+            raise ValueError("The PDF is password-protected.") from None
+        raise ValueError("Could not read the .pdf file.") from None
+    if g is None or len(g["columns"]) < 2 or not g["rows"]:
+        raise ValueError("No table or label/value lines found in the PDF.")
+    check_headers([h for _, h in g["columns"]])
+    if len(g["rows"]) > MAX_ROWS:
+        raise TooBig(f"The file has more than {MAX_ROWS} rows.")
+    return {"sheet": None, "header_row": 0, "page_sizes": sizes} | g
+
+
+def _pdf_table(pages) -> dict | None:
+    header, rows, where = None, [], {}
+    for pno, page in enumerate(pages, 1):
+        for t in page.find_tables():
+            cells = t.extract()
+            if not cells or sum(bool(_clean(c)) for c in cells[0]) < 4:
+                continue
+            head = [_clean(c) for c in cells[0]][:MAX_COLS]
+            if header is None:
+                header = head
+            if [norm(h) for h in head] == [norm(h) for h in header]:
+                for j, r in enumerate(cells[1:], 2):  # j: the row on this page, the header row being r1
+                    r = [_clean(c) for c in r][:MAX_COLS]
+                    if not any(r) or [norm(c) for c in r] == [norm(h) for h in header]:
+                        continue  # blank, or the header repeated inside the table
+                    rows.append((len(rows) + 1, r))
+                    boxes = t.rows[j - 1].cells
+                    where[len(rows)] = {c: (pno, f"p{pno}:r{j}c{c + 1}", _box(boxes[c] if c < len(boxes) else None))
+                                        for c in range(len(r))}
+            break  # the first qualifying table on a page
+    if header is None:
+        return None
+    return {"kind": "table", "columns": [(i, h) for i, h in enumerate(header) if h], "rows": rows, "where": where}
+
+
+def _pdf_statements(pages) -> dict:
+    statements, first = [], None  # each statement: [(label, value, page, line, bbox)]
+    for pno, page in enumerate(pages, 1):
+        new_page = True
+        for ln, line in enumerate(page.extract_text_lines(), 1):
+            if not (p := pdf_pair(line["text"])):
+                continue
+            label, value = p
+            if first is None or (new_page and norm(label) == first):
+                first = first or norm(label)
+                statements.append([])
+            new_page = False
+            chars = [c for c in line["chars"] if not c["text"].isspace()]
+            mine = chars[max(0, len(chars) - len("".join(value.split()))):] or chars
+            box = [min(c["x0"] for c in mine), min(c["top"] for c in mine), max(c["x1"] for c in mine), max(c["bottom"] for c in mine)]
+            statements[-1].append((label, value, pno, ln, _box(box)))
+    labels, rows, where = [], [], {}
+    for n, st in enumerate(statements, 1):
+        seen, cells = {}, {}
+        for label, value, pno, ln, box in st:
+            seen[label] = seen.get(label, 0) + 1
+            name = label if seen[label] == 1 else f"{label} ({seen[label]})"
+            if name not in labels:
+                labels.append(name)
+            cells[labels.index(name)] = (value, (pno, f"p{pno}:{ln}", box))
+        rows.append((n, cells))
+    return {"kind": "statement", "columns": list(enumerate(labels[:MAX_COLS])),
+            "rows": [(n, [c[0] if (c := cells.get(i)) else None for i in range(min(len(labels), MAX_COLS))]) for n, cells in rows],
+            "where": {n: {i: c[1] for i, c in cells.items() if i < MAX_COLS} for n, cells in rows}}
+
+
+def pdf_page_png(data: bytes, n: int) -> bytes | None:
+    """Page n (1-based) as a PNG at most 1600 px wide, or None when there is no such page."""
+    import pdfplumber
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        if not 1 <= n <= len(pdf.pages):
+            return None
+        page = pdf.pages[n - 1]
+        buf = io.BytesIO()
+        page.to_image(width=min(1600, round(float(page.width) * 2))).save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def within(seconds: float, fn, *args):
+    """fn(*args), or ValueError("The PDF took too long to read.") after seconds."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as Late
+    ex = ThreadPoolExecutor(max_workers=1)
+    try:
+        return ex.submit(fn, *args).result(timeout=seconds)
+    except Late:
+        # ponytail: a thread cannot be killed, so a slow parse finishes in the background; a worker process if hostile PDFs matter
+        raise ValueError("The PDF took too long to read.") from None
+    finally:
+        ex.shutdown(wait=False)
 
 
 def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, dict, int]]]:

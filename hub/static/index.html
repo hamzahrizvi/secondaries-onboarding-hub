@@ -71,8 +71,8 @@
           <input class="field needs-write" id="upAdmin" name="administrator" list="admins" required maxlength="120" placeholder="Who sent it" autocomplete="off">
           <datalist id="admins"></datalist>
           <label class="label">File</label>
-          <label class="drop" id="drop" data-tip=".csv or .xlsx, up to 5 MB"><i data-ic="upload"></i><b id="dropName">Choose or drop a file</b><small>.csv or .xlsx</small>
-            <input class="needs-write" type="file" name="file" accept=".csv,.xlsx" required></label>
+          <label class="drop" id="drop" data-tip=".csv, .xlsx or a text .pdf, up to 5 MB"><i data-ic="upload"></i><b id="dropName">Choose or drop a file</b><small>.csv, .xlsx or .pdf</small>
+            <input class="needs-write" type="file" name="file" accept=".csv,.xlsx,.pdf" required></label>
           <button class="btn white full needs-write" type="submit"><i data-ic="check"></i>Check and load</button>
           <p id="upMsg" class="msg"></p>
         </form>

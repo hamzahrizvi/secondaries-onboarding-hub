@@ -16,7 +16,8 @@ jobs:
       # tests/test_oidc_real.py signs in against node-oidc-provider; with CI set it fails rather than skips
       - run: npm ci
         working-directory: tests/idp
-      - run: pip install -r requirements.txt pytest==9.2.0
+      # reportlab builds the PDFs tests/test_wo9.py uploads; playwright stays out (the Edge tests skip in CI)
+      - run: pip install -r requirements.txt pytest==9.2.0 reportlab==5.2.0
       - run: python -m pytest -q
 
   container:

@@ -83,6 +83,15 @@ Short answers to what a bank's vendor review usually asks, for this version of t
     second. Files are parsed and their rows checked before the database lock is taken, never under it, so
     another client's requests are not held up by someone else's upload, confirm or approval. Every refused upload (413, 415, 422, and 423 while intake is paused) is written to the audit log. The 5 MB check happens after the
     upload is received, so a request size limit at the proxy is still needed.
+    PDFs (WO-9) are read with pdfplumber (pdfminer.six underneath; text and ruling lines only, no scripts, forms
+    or embedded files are run or opened). Refused with 422 and audited: a file that does not start like a PDF,
+    any encrypted PDF (even one that opens without a password), more than 50 pages, fewer than 20 characters of
+    text (a scan), or more than 10 seconds of reading. The 10-second limit is a wall clock on the request: a
+    parse that runs past it carries on in a background thread until it finishes, so a worker process would be
+    the next step if hostile PDFs became a real concern. Page images for the Source panel are rendered by
+    pdfium (pypdfium2) at most 1600 px wide, for the owning client only, served as `image/png` with `nosniff`.
+    The original-file download sends a sanitised `filename=` plus a percent-encoded `filename*=UTF-8''...`, so a
+    name can never add a header line.
 15. **Is input validated?** Mapping bodies, webhook URLs, notes and sign-in fields are validated; SQL is
     parametrised everywhere; the UI escapes all file content before display.
 16. **Session handling?** Signed cookie (itsdangerous), SameSite=Lax, with the Secure flag on (it can only be
@@ -98,5 +107,7 @@ Short answers to what a bank's vendor review usually asks, for this version of t
     not proof of anything: two requests can share one. A Monitoring page shows the straight-through rate, median time from upload to
     loaded, exceptions per administrator and which rules fired.
 19. **Data retention and deletion?** Nothing is deleted automatically and there is no per-client delete yet.
-20. **Dependencies?** FastAPI, uvicorn, httpx, openpyxl, python-multipart, itsdangerous, pinned in
-    `requirements.txt`. No automated vulnerability scanning in CI yet.
+20. **Dependencies?** FastAPI, uvicorn, httpx, openpyxl, python-multipart, itsdangerous and (from WO-9)
+    pdfplumber 0.11.11 (MIT; brings pdfminer.six (MIT), pypdfium2 (Apache-2.0/BSD-3) and Pillow), pinned in
+    `requirements.txt`. reportlab builds sample and test PDFs and is a dev dependency only. PyMuPDF (AGPL) is
+    not used. No automated vulnerability scanning in CI yet.

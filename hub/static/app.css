@@ -360,6 +360,14 @@ input[type="date"].field { color-scheme:dark; }
 .src-list > div:not(.thead) + div { border-top:1px solid rgba(255,255,255,.05); }
 .src-list > div > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .src-list .bad { color:var(--bad); }
+.src-page { margin:12px 0; max-height:min(46vh, 420px); overflow:auto; border:1px solid var(--stroke); border-radius:14px; background:#fff; }
+.src-page > div { position:relative; min-width:420px; }
+.src-page img { display:block; width:100%; }
+.src-page mark { position:absolute; background:rgba(94,230,255,.18); box-shadow:0 0 0 2px var(--aqua); border-radius:3px; transition:all .25s var(--ease); }
+.src-page mark.bad { background:rgba(255,107,107,.18); box-shadow:0 0 0 2px var(--bad); }
+.src-list.pdf > div { grid-template-columns:minmax(0, 1.2fr) 66px minmax(0, 1fr) minmax(0, 1fr); }
+.src-list.pdf [data-f] { cursor:pointer; border-radius:8px; }
+.src-list.pdf [data-f].on { background:rgba(94,230,255,.1); }
 .src-none { display:flex; gap:12px; align-items:flex-start; margin:8px 0 16px; }
 .src-btn { flex:none; }
 button.tr { cursor:pointer; } button.tr:hover { background:rgba(255,255,255,.06); }
