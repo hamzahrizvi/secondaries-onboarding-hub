@@ -268,19 +268,29 @@ def heuristic_suggest(headers: list[str], sample: list[dict]) -> dict:
             "decimal": _guess_decimal([x for f in MONEY for x in col(f)]), "suggested_by": "heuristic"}
 
 
-def llm_suggest(api_key: str, base_url: str, model: str, headers: list[str], sample: list[dict]) -> dict | None:
-    """Ask an OpenAI-compatible model. Only headers and up to 3 sample rows leave the app; the answer is checked."""
+def llm_suggest(api_key: str, base_url: str, model: str, headers: list[str], sample: list[dict],
+                transport: httpx.BaseTransport | None = None) -> dict | None:
+    """Ask an OpenAI-compatible model. Only headers and up to 3 sample rows leave the app; the answer is checked.
+    None for an answer that is not usable (the caller then uses the heuristic); network errors raise."""
     rows = [[text(r.get(h)) for h in headers] for r in sample[:3]]
     prompt = ("Map these spreadsheet columns from a private-fund capital account statement to target fields. "
               f"Targets: {FIELDS}. Reply with JSON only: {{\"mapping\": {{header: target or null}}, "
               "\"date_format\": python strptime format, \"decimal\": \".\" or \",\"}}.\n"
               f"Headers: {json.dumps(headers)}\nSample rows: {json.dumps(rows)}")
-    r = httpx.post(f"{base_url.rstrip('/')}/chat/completions", timeout=20,
-                   headers={"Authorization": f"Bearer {api_key}"},
+    with httpx.Client(transport=transport, timeout=20) as c:
+        r = c.post(f"{base_url.rstrip('/')}/chat/completions", headers={"Authorization": f"Bearer {api_key}"},
                    json={"model": model, "temperature": 0, "response_format": {"type": "json_object"},
-                         "messages": [{"role": "user", "content": prompt}]})
+                         "messages": [{"role": "system", "content": "You answer with one JSON object and nothing else."},
+                                      {"role": "user", "content": prompt}]})
     r.raise_for_status()
-    out = json.loads(r.json()["choices"][0]["message"]["content"])
+    try:
+        content = r.json()["choices"][0]["message"]["content"].strip()
+        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)  # some models wrap JSON in a code fence
+        out = json.loads(content)
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return None
+    if not isinstance(out, dict):
+        return None
     m, fmt, dec = out.get("mapping"), out.get("date_format"), out.get("decimal")
     if not isinstance(m, dict) or dec not in (".", ",") or not isinstance(fmt, str) or not date_format_ok(fmt):
         return None

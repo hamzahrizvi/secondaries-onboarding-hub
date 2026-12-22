@@ -264,3 +264,14 @@ def test_xlsx_text_cells(login):
 def test_ui_served(app):
     r = TestClient(app).get("/")
     assert r.status_code == 200 and "Exceptions" in r.text and "alert(" not in r.text and "confirm(" not in r.text
+
+
+def test_second_quarter_sample_loads_without_asking(login):
+    c = login()
+    q2 = load(c, (SAMPLES / "larchwick_fund_services_2026Q2.csv").read_bytes(), name="q2.csv", administrator="Larchwick Fund Services")
+    assert (q2["positions"], q2["exceptions"]) == (7, 1)
+    r = upload(c, (SAMPLES / "larchwick_fund_services_2026Q3.csv").read_bytes(), name="q3.csv", administrator="Larchwick Fund Services")
+    assert r.status_code == 201 and r.json()["status"] == "processed"
+    assert (r.json()["positions"], r.json()["exceptions"]) == (8, 0)
+    pf = {(p["fund_name"], p["lp_name"]): p for p in c.get("/api/portfolio").json()}
+    assert len(pf) == 8 and all(p["as_of_date"] == "2026-09-30" for p in pf.values())

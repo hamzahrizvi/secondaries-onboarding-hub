@@ -8,7 +8,8 @@ Short answers to what a bank's vendor review usually asks, for this version of t
    with PKCE). The ID token's RS256 signature is checked against the IdP's published keys, plus issuer, audience,
    expiry, nonce, and `nbf`/`iat` when present. The IdP's discovery document must name the same issuer as
    `OIDC_ISSUER` or sign-in is refused. A name-only dev sign-in exists for local use only: it is off unless
-   `HUB_DEV_LOGIN=1`, and the app will not start with dev sign-in and OIDC both configured.
+   `HUB_DEV_LOGIN=1`, and the app will not start with dev sign-in and OIDC both configured. The flow is tested
+   end to end against a local mock provider (`tests/test_sso.py`), not yet against a real Entra or Auth0 tenant.
 4. **MFA?** Whatever the client's IdP enforces. The hub has no passwords of its own.
 5. **How are clients kept apart?** The client (tenant) comes from one explicit ID-token claim named by
    `OIDC_TENANT_CLAIM`; there is no default, and SSO will not start without it. A token without that claim is

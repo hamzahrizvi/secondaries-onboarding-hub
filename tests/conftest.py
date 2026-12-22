@@ -50,3 +50,31 @@ def load(c, data: bytes, name="s.csv", administrator="Test Admin"):
         assert r.status_code == 200, r.text
         j = r.json()
     return j
+
+
+from contextlib import contextmanager  # noqa: E402
+import socket  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+import uvicorn  # noqa: E402
+
+
+@contextmanager
+def live_server(asgi_app):
+    """Run an ASGI app on a free 127.0.0.1 port in a thread; yields its base URL."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(asgi_app, log_level="warning", lifespan="off"))
+    th = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    th.start()
+    for _ in range(200):
+        if server.started:
+            break
+        time.sleep(0.02)
+    try:
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+    finally:
+        server.should_exit = True
+        th.join(5)
+        sock.close()

@@ -164,6 +164,7 @@ async function api(path, opt = {}) {
 function say(el, text, ok) { el.textContent = text; el.className = "msg " + (ok ? "ok" : "bad"); }
 
 async function showLogin() {
+  me = null;
   $("#app").hidden = true; $("#login").hidden = false;
   const c = await api("/auth/config");
   $("#devForm").hidden = !c.dev_login;
@@ -176,24 +177,26 @@ async function start() {
   $("#who").textContent = `${me.user} · ${me.tenant} · ${me.role}`;
   document.querySelectorAll(".needs-write").forEach(b => { b.disabled = me.role === "read_only"; if (b.disabled) b.title = "Your role is view only"; });
   ({fields, required} = await api("/api/schema"));
-  show(location.hash.slice(1) || "upload");
+  show(location.hash.slice(1));  // the tab asked for before sign-in, if any
 }
 $("#devForm").onsubmit = async e => {
   e.preventDefault();
   try { await api("/auth/dev-login", {method: "POST", json: Object.fromEntries(new FormData(e.target))}); say($("#loginMsg"), ""); start(); }
   catch (err) { say($("#loginMsg"), err.message); }
 };
-$("#logout").onclick = async () => { await api("/auth/logout", {method: "POST"}); me = null; showLogin(); };
+$("#logout").onclick = async () => { await api("/auth/logout", {method: "POST"}); showLogin(); };
 
 const loaders = {upload: loadStatements, mapping: loadMapping, portfolio: loadPortfolio, exceptions: loadExceptions, audit: loadAudit};
+// The URL hash is the tab: links like /#exceptions work, back and forward move between tabs.
+function go(t) { if (location.hash === "#" + t) show(t); else location.hash = t; }
+window.addEventListener("hashchange", () => { if (me) show(location.hash.slice(1)); });  // signed out: start() picks it up
 function show(t) {
-  if (!loaders[t]) t = "upload";
+  if (!loaders[t]) { t = "upload"; history.replaceState(null, "", "#upload"); }
   document.querySelectorAll("nav .tab[data-t]").forEach(b => b.classList.toggle("on", b.dataset.t === t));
   document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id === "t-" + t));
-  history.replaceState(null, "", "#" + t);
   loaders[t]().catch(err => console.warn(err));
 }
-document.querySelectorAll("nav .tab[data-t]").forEach(b => b.onclick = () => show(b.dataset.t));
+document.querySelectorAll("nav .tab[data-t]").forEach(b => b.onclick = () => go(b.dataset.t));
 
 const statusPill = s => s === "processed" ? `<span class="pill ok" title="Checked and loaded">processed</span>`
   : `<span class="pill warn" title="Columns need matching before it loads">needs mapping</span>`;
@@ -205,7 +208,7 @@ async function loadStatements() {
     <td>${esc(s.administrator)}</td><td>${statusPill(s.status)}</td><td class="n">${s.positions}</td><td class="n">${s.exceptions}</td></tr>`).join("")
     || `<tr><td colspan="5" class="mute">No files yet.</td></tr>`;
   $("#admins").innerHTML = [...new Set(statements.map(s => s.administrator))].map(a => `<option value="${esc(a)}">`).join("");
-  document.querySelectorAll("#stRows tr.click").forEach(tr => tr.onclick = () => { pendingId = tr.dataset.id; show("mapping"); });
+  document.querySelectorAll("#stRows tr.click").forEach(tr => tr.onclick = () => { pendingId = tr.dataset.id; go("mapping"); });
 }
 $("#upForm").onsubmit = async e => {
   e.preventDefault();
@@ -215,13 +218,14 @@ $("#upForm").onsubmit = async e => {
     e.target.file.value = "";
     if (r.duplicate_file) say($("#upMsg"), `Already uploaded as file ${r.id}. Nothing was loaded twice.`, true);
     else if (r.status === "processed") say($("#upMsg"), `Loaded with the saved mapping: ${r.positions} positions, ${r.exceptions} exceptions.`, true);
-    else { pendingId = r.id; say($("#upMsg"), "", true); return show("mapping"); }
+    else { pendingId = r.id; say($("#upMsg"), "", true); return go("mapping"); }
     loadStatements();
   } catch (err) { say($("#upMsg"), err.message); }
   finally { btn.disabled = me.role === "read_only"; }
 };
 
 async function loadMapping() {
+  say($("#mapMsg"), "", true);  // a message belongs to the file it was about
   statements = await api("/api/statements");
   const todo = statements.filter(s => s.status === "needs_mapping");
   $("#mapPick").innerHTML = todo.map(s => `<option value="${s.id}">${s.id} · ${esc(s.filename)}</option>`).join("") || `<option value="">Nothing to map</option>`;

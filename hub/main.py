@@ -367,11 +367,13 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
 
     @app.post("/api/statements")
     def upload(request: Request, tasks: BackgroundTasks, file: UploadFile | None = File(None),
-               administrator: str | None = Form(None), u: dict = Depends(writer), con=DB):
-        name = ((file.filename if file else "") or "").strip()[:255]
+               administrator: str | None = Form(None), u: dict = Depends(writer)):
+        # Reading the file and asking the LLM happen outside the app lock; only the database steps take it.
+        app_, name = request.app, ((file.filename if file else "") or "").strip()[:255]
 
         def reject(code: int, msg: str):
-            audit.log(con, u["tenant"], actor(u), "upload_rejected", {"filename": name, "status": code, "reason": msg})
+            with tx(app_) as con:
+                audit.log(con, u["tenant"], actor(u), "upload_rejected", {"filename": name, "status": code, "reason": msg})
             raise HTTPException(code, msg)
 
         if file is None:
@@ -386,35 +388,37 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         if not adm or len(adm) > 120:
             reject(422, "administrator is required (up to 120 characters).")
         sha = hashlib.sha256(data).hexdigest()
-        if dup := con.execute("SELECT * FROM statements WHERE tenant = ? AND sha256 = ?", (u["tenant"], sha)).fetchone():
-            audit.log(con, u["tenant"], actor(u), "duplicate_file", {"statement_id": dup["id"], "filename": name, "sha256": sha})
-            return statement_view(dup) | {"duplicate_file": True}
         try:
             headers, rows = ingest.read_table(data, name)
         except ValueError as e:
             reject(422, str(e))
         sample = [cells for _, cells in rows[:3]]
-        cur = con.execute("INSERT INTO statements (tenant, administrator, filename, sha256, content, status, uploaded_by, "
-                          "uploaded_at, headers_json, sample_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                          (u["tenant"], adm, name, sha, data, "needs_mapping", u["user"], now(), json.dumps(headers),
-                           json.dumps([[ingest.text(r.get(h)) for h in headers] for r in sample])))
-        st = con.execute("SELECT * FROM statements WHERE id = ?", (cur.lastrowid,)).fetchone()
-        audit.log(con, u["tenant"], actor(u), "upload",
-                  {"statement_id": st["id"], "filename": name, "administrator": adm, "sha256": sha, "rows": len(rows)})
-        saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()
-        if saved and set(json.loads(saved["mapping_json"])) <= set(headers):
-            res = processed(request, tasks, con, u, st, json.loads(saved["mapping_json"]), saved["date_format"], saved["decimal"], "saved")
-            return JSONResponse(res, status_code=201)
+        with tx(app_) as con:
+            if dup := con.execute("SELECT * FROM statements WHERE tenant = ? AND sha256 = ?", (u["tenant"], sha)).fetchone():
+                audit.log(con, u["tenant"], actor(u), "duplicate_file", {"statement_id": dup["id"], "filename": name, "sha256": sha})
+                return statement_view(dup) | {"duplicate_file": True}
+            cur = con.execute("INSERT INTO statements (tenant, administrator, filename, sha256, content, status, uploaded_by, "
+                              "uploaded_at, headers_json, sample_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                              (u["tenant"], adm, name, sha, data, "needs_mapping", u["user"], now(), json.dumps(headers),
+                               json.dumps([[ingest.text(r.get(h)) for h in headers] for r in sample])))
+            st = con.execute("SELECT * FROM statements WHERE id = ?", (cur.lastrowid,)).fetchone()
+            audit.log(con, u["tenant"], actor(u), "upload",
+                      {"statement_id": st["id"], "filename": name, "administrator": adm, "sha256": sha, "rows": len(rows)})
+            saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()
+            if saved and set(json.loads(saved["mapping_json"])) <= set(headers):
+                res = processed(request, tasks, con, u, st, json.loads(saved["mapping_json"]), saved["date_format"], saved["decimal"], "saved")
+                return JSONResponse(res, status_code=201)
         suggestion = None
-        if request.app.state.llm:
+        if app_.state.llm:
             try:
-                suggestion = request.app.state.llm(headers, sample)
+                suggestion = app_.state.llm(headers, sample)
             except Exception as e:
-                log.warning("LLM suggestion failed, using heuristic: %s", e)
+                log.warning("LLM suggestion failed, using heuristic: %s", type(e).__name__)
         suggestion = suggestion or ingest.heuristic_suggest(headers, sample)
-        con.execute("UPDATE statements SET suggestion_json = ? WHERE id = ?", (json.dumps(suggestion), st["id"]))
-        audit.log(con, u["tenant"], actor(u), "mapping_suggested", {"statement_id": st["id"], "suggestion": suggestion})
-        st = con.execute("SELECT * FROM statements WHERE id = ?", (st["id"],)).fetchone()
+        with tx(app_) as con:
+            con.execute("UPDATE statements SET suggestion_json = ? WHERE id = ?", (json.dumps(suggestion), st["id"]))
+            audit.log(con, u["tenant"], actor(u), "mapping_suggested", {"statement_id": st["id"], "suggestion": suggestion})
+            st = con.execute("SELECT * FROM statements WHERE id = ?", (st["id"],)).fetchone()
         return JSONResponse(statement_view(st) | {"duplicate_file": False}, status_code=201)
 
     @app.get("/api/statements")
