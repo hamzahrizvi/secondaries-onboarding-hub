@@ -10,6 +10,8 @@ actual calls and distributions, and bids as a % of that NAV. Every decision goes
 |---|---|---|
 | ![Portfolio](docs/screens/portfolio_1536x864.png) | ![Mapping](docs/screens/mapping_1536x864.png) | ![Pricing](docs/screens/pricing_1536x864.png) |
 
+**2-minute walkthrough:** [demo/demo.mp4](demo/demo.mp4) (upload, mapping, exceptions, portfolio, pricing, audit).
+
 Quick start (dev sign-in, sample statements in `samples/`):
 
 ```
