@@ -29,10 +29,11 @@ Environment:
 |---|---|
 | `HUB_DB` | SQLite file (default `hub.db`) |
 | `HUB_DEV_LOGIN=1` | enable `POST /auth/dev-login` |
-| `HUB_SESSION_SECRET` | cookie signing key; set it, or sessions end on every restart |
-| `HUB_HTTPS_ONLY=1` | session cookie only over https |
-| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | turn on SSO (code flow with PKCE) |
-| `OIDC_TENANT_CLAIM` | claim that names the client (default `tid`) |
+| `HUB_SESSION_SECRET` | cookie signing key; required (the server will not start without it) unless dev login is on |
+| `HUB_HTTPS_ONLY=1` | with dev login, still mark the session cookie Secure (always Secure otherwise) |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | turn on SSO (code flow with PKCE); not allowed together with dev login |
+| `OIDC_TENANT_CLAIM` | required with SSO: the ID-token claim that names the client |
+| `HUB_ALLOW_PRIVATE_WEBHOOKS=1` | let webhooks reach loopback/private addresses (local testing only; off by default) |
 | `OIDC_REDIRECT_URI` | callback URL if the app sits behind a proxy |
 | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | optional LLM mapping suggestions (OpenAI-compatible) |
 
@@ -76,7 +77,7 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `GET /api/portfolio` | any | latest row per fund and LP |
 | `GET /api/exceptions?status=open\|resolved` | any | failed rows |
 | `POST /api/exceptions/{id}/resolve` | admin, analyst | close with a note |
-| `POST/GET /api/webhooks`, `DELETE /api/webhooks/{id}` | admin | `statement.processed` events, `X-Hub-Signature-256` HMAC |
+| `POST/GET /api/webhooks`, `DELETE /api/webhooks/{id}` | admin | `statement.processed` events, `X-Hub-Signature-256` HMAC; public hosts only, 5 per client |
 | `GET /api/audit`, `GET /api/audit/verify` | any | own entries, whole-chain check |
 
 Another client's object always answers 404.

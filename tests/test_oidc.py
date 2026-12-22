@@ -69,3 +69,15 @@ def test_id_token_checks(key):
     forged = b64e(json.dumps(good | {"tid": "globex"}).encode())
     with pytest.raises(ValueError, match="signature"):
         verify_id_token(f"{h}.{forged}.{s}", jwks, "https://idp.test", "hub", "N", now=1_900_000_000)
+
+
+def test_nbf_and_iat_in_future_rejected(key):
+    n, e, _ = key
+    jwks = {"keys": [{"kty": "RSA", "kid": "k1", "n": b64e(n.to_bytes((n.bit_length() + 7) // 8, "big")), "e": b64e(e.to_bytes(3, "big"))}]}
+    good = {"iss": "https://idp.test", "aud": "hub", "exp": 2_000_000_000, "nonce": "N", "sub": "u1",
+            "nbf": 1_899_999_000, "iat": 1_899_999_000}
+    check = lambda claims: verify_id_token(token(key, claims), jwks, "https://idp.test", "hub", "N", now=1_900_000_000)
+    assert check(good)["sub"] == "u1"
+    for bad in ({"nbf": 1_900_001_000}, {"iat": 1_900_001_000}, {"nbf": "soon"}):
+        with pytest.raises(ValueError):
+            check(good | bad)

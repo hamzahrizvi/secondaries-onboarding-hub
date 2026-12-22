@@ -59,19 +59,32 @@ def verify_id_token(token: str, jwks: dict, issuer: str, client_id: str, nonce: 
         raise ValueError("wrong audience")
     if not isinstance(claims.get("exp"), (int, float)) or claims["exp"] < now - 60:
         raise ValueError("expired")
+    for c in ("nbf", "iat"):
+        if c in claims and (not isinstance(claims[c], (int, float)) or claims[c] > now + 60):
+            raise ValueError(f"{c} in the future")
     if not nonce or not hmac.compare_digest(str(claims.get("nonce", "")), nonce):
         raise ValueError("wrong nonce")
     return claims
 
 
+def pick_role(roles) -> str:
+    """First of admin, analyst, read_only in the roles claim, matched exactly; a lone string counts as one role."""
+    roles = [roles] if isinstance(roles, str) else roles if isinstance(roles, list) else []
+    return next((x for x in ROLES if x in roles), "read_only")
+
+
 class OIDC:
     def __init__(self, issuer: str, client_id: str, client_secret: str, tenant_claim: str, redirect_uri: str | None):
+        if not tenant_claim:
+            raise RuntimeError("OIDC_TENANT_CLAIM must name the claim that holds the client (tenant).")
         self.issuer, self.client_id, self.client_secret = issuer.rstrip("/"), client_id, client_secret
         self.tenant_claim, self.redirect_uri, self._conf = tenant_claim, redirect_uri, None
 
     def conf(self) -> dict:
         if self._conf is None:  # ponytail: discovery and JWKS cached for the process life; refetch on key rotation
             c = httpx.get(f"{self.issuer}/.well-known/openid-configuration", timeout=5).raise_for_status().json()
+            if str(c.get("issuer", "")).rstrip("/") != self.issuer:
+                raise ValueError("discovery issuer does not match OIDC_ISSUER")
             c["jwks"] = httpx.get(c["jwks_uri"], timeout=5).raise_for_status().json()
             self._conf = c
         return self._conf
@@ -95,11 +108,10 @@ class OIDC:
             "client_id": self.client_id, "client_secret": self.client_secret, "code_verifier": pending["verifier"]})
         if r.status_code != 200 or "id_token" not in r.json():
             raise ValueError("token exchange failed")
-        claims = verify_id_token(r.json()["id_token"], c["jwks"], c.get("issuer", self.issuer), self.client_id, pending["nonce"])
+        claims = verify_id_token(r.json()["id_token"], c["jwks"], c["issuer"], self.client_id, pending["nonce"])
         tenant = claims.get(self.tenant_claim)
         if not tenant or not isinstance(tenant, str):
             raise ValueError("no tenant claim")
-        roles = claims.get("roles") or []
-        role = next((x for x in ROLES if x in roles), "read_only")
+        role = pick_role(claims.get("roles"))
         user = claims.get("preferred_username") or claims.get("email") or claims["sub"]
         return {"user": str(user), "tenant": tenant, "role": role}

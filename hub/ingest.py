@@ -19,6 +19,12 @@ MONEY = FIELDS[4:]
 CURRENCIES = {"USD", "EUR", "GBP", "CHF", "JPY", "CAD", "AUD", "SEK", "NOK", "DKK", "SGD", "HKD"}
 QUARTER_ENDS = {(3, 31), (6, 30), (9, 30), (12, 31)}
 TOLERANCE = Decimal("1.00")
+MAX_ROWS, MAX_COLS = 50_000, 200
+
+
+class TooBig(ValueError):
+    pass
+
 DATE_FORMATS = ["%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d.%m.%Y", "%d-%b-%Y", "%d %b %Y", "%d-%m-%Y", "%Y/%m/%d",
                 "%d %B %Y", "%B %d, %Y", "%b %d, %Y", "%Y%m%d", "%d.%m.%y", "%d/%m/%y"]
 
@@ -77,11 +83,27 @@ def text(v) -> str:
 
 def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, dict]]]:
     """Headers and data rows as (1-based row number, {header: cell}). Raises ValueError on a file it cannot read."""
+    def capped(rows):
+        """Rows cut to MAX_COLS with trailing blanks dropped; ValueError past MAX_ROWS."""
+        out = []
+        for r in rows:
+            r = list(r[:MAX_COLS])
+            while r and r[-1] is None:
+                r.pop()
+            out.append(r)
+            if len(out) > MAX_ROWS:
+                raise TooBig(f"The file has more than {MAX_ROWS} rows.")
+        return out
+
     if filename.lower().endswith(".xlsx"):
         try:
             wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-            raw = [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)]
+            ws = wb.worksheets[0]
+            ws.reset_dimensions()  # never trust the file's <dimension>: A1:XFD2000 would pad every row to 16,384 cells
+            raw = capped(ws.iter_rows(max_col=MAX_COLS, values_only=True))
             wb.close()
+        except TooBig:
+            raise
         except Exception as e:
             raise ValueError(f"Could not read the .xlsx file ({type(e).__name__}).") from None
     else:
@@ -91,7 +113,10 @@ def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, d
             s = data.decode("cp1252", errors="replace")
         first = s.split("\n", 1)[0]
         delim = max(",;\t|", key=first.count)
-        raw = list(csv.reader(io.StringIO(s), delimiter=delim))
+        try:
+            raw = capped(csv.reader(io.StringIO(s), delimiter=delim))
+        except csv.Error as e:
+            raise ValueError(f"Could not read the .csv file ({e}).") from None
     blank = lambda r: all(text(c) == "" for c in r)
     while raw and blank(raw[0]):
         raw.pop(0)

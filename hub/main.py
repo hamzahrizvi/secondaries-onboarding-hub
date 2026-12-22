@@ -4,19 +4,23 @@ from __future__ import annotations
 import functools
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import secrets
+import socket
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, StringConstraints
 from starlette.middleware.sessions import SessionMiddleware
@@ -26,6 +30,11 @@ from .oidc import OIDC
 
 log = logging.getLogger("hub")
 MAX_BYTES = 5 * 1024 * 1024
+MAX_WEBHOOKS = 5
+WEBHOOK_DEADLINE = 5.0  # seconds, total, per delivery
+# ponytail: a receiver that dribbles bytes keeps one worker busy until httpx's per-phase timeouts give up;
+# the request has long returned by then. Pool size caps how many such sends run at once.
+_webhook_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="webhook")
 STATIC = Path(__file__).parent / "static"
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
@@ -60,13 +69,41 @@ def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def send_webhook(url: str, body: bytes, headers: dict) -> bool:
+def origin(url: str) -> str:
+    """scheme://host only: what goes in logs and the audit trail (paths and queries can carry tokens)."""
+    p = urlparse(url)
+    return f"{p.scheme}://{p.hostname}"
+
+
+def host_is_global(host: str | None) -> bool | None:
+    """True if every address the host resolves to is public, False if any is not, None if it does not resolve."""
     try:
-        httpx.post(url, content=body, headers=headers, timeout=5).raise_for_status()
-        return True
-    except httpx.HTTPError as e:
-        log.warning("webhook to %s failed: %s", url, e)
-        return False
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError, ValueError):
+        return None
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            return False
+    return bool(infos)
+
+
+def make_sender(allow_private: bool):
+    def send_webhook(url: str, body: bytes, headers: dict) -> bool:
+        # ponytail: httpx resolves the host again on connect, so DNS rebinding between check and connect is possible;
+        # pin the checked IP in a custom transport if that matters
+        if not allow_private and host_is_global(urlparse(url).hostname) is not True:
+            log.warning("webhook to %s refused: host is not a public address", origin(url))
+            return False
+        try:
+            httpx.post(url, content=body, headers=headers, timeout=WEBHOOK_DEADLINE, follow_redirects=False).raise_for_status()
+            return True
+        except httpx.HTTPError as e:
+            log.warning("webhook to %s failed: %s", origin(url), type(e).__name__)
+            return False
+    return send_webhook
 
 
 class DevLogin(BaseModel):
@@ -91,14 +128,22 @@ class WebhookIn(BaseModel):
 
 # ---- request dependencies ----
 
-def db(request: Request):
-    st = request.app.state
-    with st.lock:  # ponytail: one lock for the whole app; fine for a few users, move to Postgres for more
+@contextmanager
+def tx(app):
+    with app.state.lock:  # ponytail: one lock for the whole app; fine for a few users, move to Postgres for more
         try:
-            yield st.con
+            yield app.state.con
         except BaseException:
-            st.con.rollback()
+            app.state.con.rollback()
             raise
+
+
+def _db(request: Request):
+    with tx(request.app) as con:
+        yield con
+
+
+DB = Depends(_db, scope="function")  # lock released as soon as the handler returns, before background tasks
 
 
 def who(request: Request) -> dict:
@@ -204,41 +249,70 @@ def process(con, st, mapping: dict, date_format: str, dec: str) -> tuple[int, in
     return npos, nexc
 
 
-def processed(request: Request, con, u: dict, st, mapping: dict, date_format: str, dec: str, how: str) -> dict:
+def deliver(app, tenant: str, who_: str, statement_id: int, body: bytes, hooks: list) -> None:
+    """Runs as a background task after the response, outside the app lock. Each send has a total deadline."""
+    for wid, url, secret in hooks:
+        sig = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        fut = _webhook_pool.submit(app.state.webhook_sender, url, body,
+                                   {"Content-Type": "application/json", "X-Hub-Signature-256": sig})
+        try:
+            ok = fut.result(timeout=WEBHOOK_DEADLINE) is not False
+        except Exception as e:
+            log.warning("webhook to %s failed: %s", origin(url), type(e).__name__)
+            ok = False
+        with tx(app) as con:
+            audit.log(con, tenant, who_, "webhook_sent" if ok else "webhook_failed",
+                      {"webhook_id": wid, "url": origin(url), "statement_id": statement_id})
+
+
+def processed(request: Request, tasks: BackgroundTasks, con, u: dict, st, mapping: dict, date_format: str, dec: str, how: str) -> dict:
     npos, nexc = process(con, st, mapping, date_format, dec)
     audit.log(con, u["tenant"], actor(u), "statement_processed",
               {"statement_id": st["id"], "positions": npos, "exceptions": nexc, "mapping": how})
     body = json.dumps({"event": "statement.processed", "statement_id": st["id"], "tenant": u["tenant"],
                        "positions": npos, "exceptions": nexc}, separators=(",", ":")).encode()
-    # ponytail: webhooks go out inline under the app lock (5 s timeout each); queue them if a tenant has many
-    for w in con.execute("SELECT * FROM webhooks WHERE tenant = ? ORDER BY id", (u["tenant"],)).fetchall():
-        sig = "sha256=" + hmac.new(w["secret"].encode(), body, hashlib.sha256).hexdigest()
-        try:
-            ok = request.app.state.webhook_sender(w["url"], body, {"Content-Type": "application/json",
-                                                                    "X-Hub-Signature-256": sig}) is not False
-        except Exception:
-            log.exception("webhook sender raised")
-            ok = False
-        audit.log(con, u["tenant"], actor(u), "webhook_sent" if ok else "webhook_failed",
-                  {"webhook_id": w["id"], "url": w["url"], "statement_id": st["id"]})
+    hooks = [(w["id"], w["url"], w["secret"])
+             for w in con.execute("SELECT * FROM webhooks WHERE tenant = ? ORDER BY id", (u["tenant"],))]
+    if hooks:
+        tasks.add_task(deliver, request.app, u["tenant"], actor(u), st["id"], body, hooks)
     return {"id": st["id"], "status": "processed", "positions": npos, "exceptions": nexc, "duplicate_file": False}
 
 
 # ---- app ----
 
-def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
-    app = FastAPI(title="Secondaries Onboarding Hub")
-    app.add_middleware(SessionMiddleware, secret_key=os.environ.get("HUB_SESSION_SECRET") or secrets.token_hex(32),
-                       same_site="lax", https_only=os.environ.get("HUB_HTTPS_ONLY") == "1", max_age=8 * 3600)
+def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bool | None = None) -> FastAPI:
+    """allow_private_webhooks (or env HUB_ALLOW_PRIVATE_WEBHOOKS=1) lets webhooks reach loopback/private hosts.
+    Off by default; for local testing only."""
+    if allow_private_webhooks is None:
+        allow_private_webhooks = os.environ.get("HUB_ALLOW_PRIVATE_WEBHOOKS") == "1"
+    oidc_env = [os.environ.get(k) for k in ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET")]
+    if any(oidc_env) and not all(oidc_env):
+        raise RuntimeError("Set all of OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET, or none.")
+    if all(oidc_env) and dev_login:
+        raise RuntimeError("Dev login and OIDC are both configured; turn one off.")
+    sso = OIDC(*oidc_env, os.environ.get("OIDC_TENANT_CLAIM"), os.environ.get("OIDC_REDIRECT_URI")) if all(oidc_env) else None
+    session_secret = os.environ.get("HUB_SESSION_SECRET")
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        # Checked when the server starts, not in create_app: the module-level `app` is built on import (contract).
+        if not dev_login and not session_secret:
+            raise RuntimeError("HUB_SESSION_SECRET is required unless HUB_DEV_LOGIN=1.")
+        yield
+
+    app = FastAPI(title="Secondaries Onboarding Hub", lifespan=lifespan)
+    # Secure cookie always, except with dev login (plain http on localhost) unless HUB_HTTPS_ONLY=1 asks for it.
+    app.add_middleware(SessionMiddleware, secret_key=session_secret or secrets.token_hex(32), same_site="lax",
+                       https_only=not dev_login or os.environ.get("HUB_HTTPS_ONLY") == "1", max_age=8 * 3600)
     con = sqlite3.connect(db_path, check_same_thread=False)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
-    app.state.con, app.state.lock, app.state.webhook_sender = con, threading.Lock(), send_webhook
+    app.state.con, app.state.lock = con, threading.Lock()
+    app.state.allow_private_webhooks = allow_private_webhooks
+    app.state.webhook_sender = make_sender(allow_private_webhooks)
     key = os.environ.get("LLM_API_KEY")
     app.state.llm = functools.partial(ingest.llm_suggest, key, os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1"),
                                       os.environ.get("LLM_MODEL", "gpt-4o-mini")) if key else None
-    oidc_env = [os.environ.get(k) for k in ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET")]
-    sso = OIDC(*oidc_env, os.environ.get("OIDC_TENANT_CLAIM", "tid"), os.environ.get("OIDC_REDIRECT_URI")) if all(oidc_env) else None
 
     @app.get("/", include_in_schema=False)
     def index():
@@ -251,7 +325,7 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
 
     if dev_login:
         @app.post("/auth/dev-login")
-        def dev_login_route(body: DevLogin, request: Request, con=Depends(db)):
+        def dev_login_route(body: DevLogin, request: Request, con=DB):
             request.session["who"] = body.model_dump()
             audit.log(con, body.tenant, actor(body.model_dump()), "login", {"method": "dev", "role": body.role})
             return body.model_dump()
@@ -262,14 +336,15 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
             return RedirectResponse(sso.login_url(request.session, sso.redirect_uri or str(request.url_for("sso_callback"))))
 
         @app.get("/auth/callback")
-        def sso_callback(request: Request, code: str = "", state: str = "", con=Depends(db)):
-            try:
+        def sso_callback(request: Request, code: str = "", state: str = ""):
+            try:  # network calls to the IdP happen outside the app lock
                 u = sso.callback(request.session, code, state)
             except (ValueError, KeyError, httpx.HTTPError) as e:
                 log.warning("SSO sign-in refused: %s", e)
                 raise HTTPException(401, "Sign-in failed.") from None
             request.session["who"] = u
-            audit.log(con, u["tenant"], actor(u), "login", {"method": "oidc", "role": u["role"]})
+            with tx(request.app) as con:
+                audit.log(con, u["tenant"], actor(u), "login", {"method": "oidc", "role": u["role"]})
             return RedirectResponse("/", status_code=303)
 
     @app.get("/auth/me")
@@ -277,7 +352,9 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
         return u
 
     @app.post("/auth/logout")
-    def logout(request: Request):
+    def logout(request: Request, con=DB):
+        if u := request.session.get("who"):
+            audit.log(con, u["tenant"], actor(u), "logout", {})
         request.session.clear()
         return {"ok": True}
 
@@ -287,18 +364,25 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
         return {"fields": ingest.FIELDS, "required": ingest.REQUIRED}
 
     @app.post("/api/statements")
-    def upload(request: Request, file: UploadFile = File(...), administrator: str = Form(...),
-               u: dict = Depends(writer), con=Depends(db)):
-        name = (file.filename or "").strip()
+    def upload(request: Request, tasks: BackgroundTasks, file: UploadFile | None = File(None),
+               administrator: str | None = Form(None), u: dict = Depends(writer), con=DB):
+        name = ((file.filename if file else "") or "").strip()[:255]
+
+        def reject(code: int, msg: str):
+            audit.log(con, u["tenant"], actor(u), "upload_rejected", {"filename": name, "status": code, "reason": msg})
+            raise HTTPException(code, msg)
+
+        if file is None:
+            reject(422, "file is required.")
         if not name.lower().endswith((".csv", ".xlsx")):
-            raise HTTPException(415, "Upload a .csv or .xlsx file.")
+            reject(415, "Upload a .csv or .xlsx file.")
         # ponytail: the multipart body is spooled before this check; cap request size at the proxy as well
         data = file.file.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
-            raise HTTPException(413, "File is over 5 MB.")
-        adm = " ".join(administrator.split())
+            reject(413, "File is over 5 MB.")
+        adm = " ".join((administrator or "").split())
         if not adm or len(adm) > 120:
-            raise HTTPException(422, "administrator is required (up to 120 characters).")
+            reject(422, "administrator is required (up to 120 characters).")
         sha = hashlib.sha256(data).hexdigest()
         if dup := con.execute("SELECT * FROM statements WHERE tenant = ? AND sha256 = ?", (u["tenant"], sha)).fetchone():
             audit.log(con, u["tenant"], actor(u), "duplicate_file", {"statement_id": dup["id"], "filename": name, "sha256": sha})
@@ -306,7 +390,7 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
         try:
             headers, rows = ingest.read_table(data, name)
         except ValueError as e:
-            raise HTTPException(422, str(e)) from None
+            reject(422, str(e))
         sample = [cells for _, cells in rows[:3]]
         cur = con.execute("INSERT INTO statements (tenant, administrator, filename, sha256, content, status, uploaded_by, "
                           "uploaded_at, headers_json, sample_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -317,7 +401,7 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
                   {"statement_id": st["id"], "filename": name, "administrator": adm, "sha256": sha, "rows": len(rows)})
         saved = con.execute("SELECT * FROM mappings WHERE tenant = ? AND admin_key = ?", (u["tenant"], adm.casefold())).fetchone()
         if saved and set(json.loads(saved["mapping_json"])) <= set(headers):
-            res = processed(request, con, u, st, json.loads(saved["mapping_json"]), saved["date_format"], saved["decimal"], "saved")
+            res = processed(request, tasks, con, u, st, json.loads(saved["mapping_json"]), saved["date_format"], saved["decimal"], "saved")
             return JSONResponse(res, status_code=201)
         suggestion = None
         if request.app.state.llm:
@@ -332,16 +416,16 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
         return JSONResponse(statement_view(st) | {"duplicate_file": False}, status_code=201)
 
     @app.get("/api/statements")
-    def list_statements(u: dict = Depends(who), con=Depends(db)):
+    def list_statements(u: dict = Depends(who), con=DB):
         rows = con.execute("SELECT * FROM statements WHERE tenant = ? ORDER BY id DESC", (u["tenant"],))
         return [statement_view(r) for r in rows]
 
     @app.get("/api/statements/{sid}")
-    def get_statement(sid: str, u: dict = Depends(who), con=Depends(db)):
+    def get_statement(sid: str, u: dict = Depends(who), con=DB):
         return statement_view(owned(con, "statements", sid, u["tenant"]))
 
     @app.post("/api/statements/{sid}/mapping")
-    def confirm_mapping(sid: str, body: MappingIn, request: Request, u: dict = Depends(writer), con=Depends(db)):
+    def confirm_mapping(sid: str, body: MappingIn, request: Request, tasks: BackgroundTasks, u: dict = Depends(writer), con=DB):
         st = owned(con, "statements", sid, u["tenant"])
         if st["status"] != "needs_mapping":
             raise HTTPException(409, "This statement is already processed.")
@@ -352,18 +436,18 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
                     json.dumps(mapping), body.date_format, body.decimal, u["user"], now()))
         audit.log(con, u["tenant"], actor(u), "mapping_confirmed", {"statement_id": st["id"], "administrator": st["administrator"],
                   "mapping": mapping, "date_format": body.date_format, "decimal": body.decimal})
-        return processed(request, con, u, st, mapping, body.date_format, body.decimal, "confirmed")
+        return processed(request, tasks, con, u, st, mapping, body.date_format, body.decimal, "confirmed")
 
     # ---- read API ----
     @app.get("/api/positions")
-    def positions(fund: str | None = None, u: dict = Depends(who), con=Depends(db)):
+    def positions(fund: str | None = None, u: dict = Depends(who), con=DB):
         sql, args = "SELECT * FROM positions WHERE tenant = ?", [u["tenant"]]
         if fund:
             sql, args = sql + " AND fund_name = ? COLLATE NOCASE", args + [fund.strip()]
         return [position_view(r) for r in con.execute(sql + " ORDER BY id", args)]
 
     @app.get("/api/portfolio")
-    def portfolio(u: dict = Depends(who), con=Depends(db)):
+    def portfolio(u: dict = Depends(who), con=DB):
         rows = con.execute("""SELECT * FROM positions p WHERE tenant = ? AND id = (
             SELECT id FROM positions q WHERE q.tenant = p.tenant AND q.fund_name = p.fund_name AND q.lp_name = p.lp_name
             ORDER BY as_of_date DESC, id DESC LIMIT 1) ORDER BY fund_name, lp_name""", (u["tenant"],))
@@ -372,14 +456,14 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
                  "unfunded": ingest.money_str(r["unfunded"]), "as_of_date": r["as_of_date"]} for r in rows]
 
     @app.get("/api/exceptions")
-    def exceptions(status: Literal["open", "resolved"] | None = None, u: dict = Depends(who), con=Depends(db)):
+    def exceptions(status: Literal["open", "resolved"] | None = None, u: dict = Depends(who), con=DB):
         sql, args = "SELECT * FROM exceptions WHERE tenant = ?", [u["tenant"]]
         if status:
             sql, args = sql + " AND status = ?", args + [status]
         return [exception_view(r) for r in con.execute(sql + " ORDER BY id", args)]
 
     @app.post("/api/exceptions/{eid}/resolve")
-    def resolve(eid: str, body: ResolveIn, u: dict = Depends(writer), con=Depends(db)):
+    def resolve(eid: str, body: ResolveIn, u: dict = Depends(writer), con=DB):
         ex = owned(con, "exceptions", eid, u["tenant"])
         if ex["status"] == "resolved":
             raise HTTPException(409, "Already resolved.")
@@ -390,38 +474,47 @@ def create_app(db_path: str, dev_login: bool = False) -> FastAPI:
 
     # ---- webhooks ----
     @app.post("/api/webhooks", status_code=201)
-    def add_webhook(body: WebhookIn, u: dict = Depends(admin), con=Depends(db)):
+    def add_webhook(body: WebhookIn, request: Request, u: dict = Depends(admin)):
         p = urlparse(body.url)
         if p.scheme not in ("http", "https") or not p.hostname:
             raise HTTPException(422, "url must be an http or https URL.")
+        # DNS lookup outside the app lock. A host that does not resolve yet is accepted: the sender checks again.
+        if not request.app.state.allow_private_webhooks and host_is_global(p.hostname) is False:
+            raise HTTPException(422, "url must point to a public address (not loopback, private, link-local or reserved).")
         secret = secrets.token_hex(32)
-        cur = con.execute("INSERT INTO webhooks (tenant, url, secret, created_at) VALUES (?,?,?,?)",
-                          (u["tenant"], body.url, secret, now()))
-        audit.log(con, u["tenant"], actor(u), "webhook_created", {"webhook_id": cur.lastrowid, "url": body.url})
+        with tx(request.app) as con:
+            if con.execute("SELECT count(*) FROM webhooks WHERE tenant = ?", (u["tenant"],)).fetchone()[0] >= MAX_WEBHOOKS:
+                raise HTTPException(422, f"A client can have at most {MAX_WEBHOOKS} webhooks.")
+            cur = con.execute("INSERT INTO webhooks (tenant, url, secret, created_at) VALUES (?,?,?,?)",
+                              (u["tenant"], body.url, secret, now()))
+            audit.log(con, u["tenant"], actor(u), "webhook_created", {"webhook_id": cur.lastrowid, "url": origin(body.url)})
         return {"id": cur.lastrowid, "url": body.url, "secret": secret}
 
     @app.get("/api/webhooks")
-    def list_webhooks(u: dict = Depends(admin), con=Depends(db)):
+    def list_webhooks(u: dict = Depends(admin), con=DB):
         return [{"id": r["id"], "url": r["url"], "created_at": r["created_at"]}
                 for r in con.execute("SELECT * FROM webhooks WHERE tenant = ? ORDER BY id", (u["tenant"],))]
 
     @app.delete("/api/webhooks/{wid}", status_code=204)
-    def delete_webhook(wid: str, u: dict = Depends(admin), con=Depends(db)):
+    def delete_webhook(wid: str, u: dict = Depends(admin), con=DB):
         w = owned(con, "webhooks", wid, u["tenant"])
         con.execute("DELETE FROM webhooks WHERE id = ?", (w["id"],))
-        audit.log(con, u["tenant"], actor(u), "webhook_deleted", {"webhook_id": w["id"], "url": w["url"]})
+        audit.log(con, u["tenant"], actor(u), "webhook_deleted", {"webhook_id": w["id"], "url": origin(w["url"])})
         return Response(status_code=204)
 
     # ---- audit ----
     @app.get("/api/audit")
-    def audit_list(u: dict = Depends(who), con=Depends(db)):
+    def audit_list(u: dict = Depends(who), con=DB):
         return [{"id": r["id"], "ts": r["ts"], "actor": r["actor"], "type": r["type"], "event": r["type"],
                  "payload": json.loads(r["payload_json"]), "prev_hash": r["prev_hash"], "hash": r["hash"]}
                 for r in con.execute("SELECT * FROM audit WHERE tenant = ? ORDER BY id", (u["tenant"],))]
 
     @app.get("/api/audit/verify")
-    def audit_verify(u: dict = Depends(who), con=Depends(db)):
-        return audit.verify(con)
+    def audit_verify(u: dict = Depends(who), con=DB):
+        v = audit.verify(con)
+        if u["role"] != "admin":  # the chain is global: only an admin sees its size; others get their own count
+            v["events"] = con.execute("SELECT count(*) FROM audit WHERE tenant = ?", (u["tenant"],)).fetchone()[0]
+        return v
 
     return app
 

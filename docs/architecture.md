@@ -46,6 +46,7 @@ resolve), `read_only` (GET only).
 One chain for all clients; each client reads its own entries; verify walks the whole chain and also checks
 the autoincrement counter so removed newest entries are caught.
 
-**Limits.** One process-wide lock serialises requests, and webhooks are sent inline with a 5 second timeout.
-That is fine for a handful of analysts; the step up is Postgres with row-level tenancy and a job queue for
-processing and webhooks.
+**Limits.** One process-wide lock serialises database work; it is released as soon as a handler returns.
+Webhooks go out afterwards as background tasks, each with a 5 second total deadline, so a slow receiver never
+holds the lock. That is fine for a handful of analysts; the step up is Postgres with row-level tenancy and a
+job queue for processing and webhooks.
