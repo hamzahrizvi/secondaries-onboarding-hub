@@ -1,0 +1,271 @@
+"""Read a statement file, suggest a column mapping, parse values and check each row against the rules."""
+from __future__ import annotations
+
+import csv
+import difflib
+import io
+import json
+import re
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+
+import httpx
+import openpyxl
+
+REQUIRED = ["fund_name", "lp_name", "as_of_date", "currency", "commitment", "contributions", "distributions", "nav",
+            "unfunded", "opening_nav", "period_contributions", "period_distributions", "period_gains"]
+FIELDS = REQUIRED + ["recallable_distributions"]
+MONEY = FIELDS[4:]
+CURRENCIES = {"USD", "EUR", "GBP", "CHF", "JPY", "CAD", "AUD", "SEK", "NOK", "DKK", "SGD", "HKD"}
+QUARTER_ENDS = {(3, 31), (6, 30), (9, 30), (12, 31)}
+TOLERANCE = Decimal("1.00")
+DATE_FORMATS = ["%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d.%m.%Y", "%d-%b-%Y", "%d %b %Y", "%d-%m-%Y", "%Y/%m/%d",
+                "%d %B %Y", "%B %d, %Y", "%b %d, %Y", "%Y%m%d", "%d.%m.%y", "%d/%m/%y"]
+
+# Normalised header (lowercase, umlauts spelled out, letters and digits only) -> target field.
+SYNONYMS = {
+    "fund_name": "fund fundname fondsname fonds partnership vehicle fundvehicle portfoliofund fundentity investmentname zielfonds",
+    "lp_name": "lp lpname investor investorname limitedpartner partner partnername anleger anlegername investorin "
+               "kommanditist gesellschafter holder client clientname shareholder",
+    "as_of_date": "asofdate asof date statementdate periodend periodenddate reportingdate valuationdate stichtag datum "
+                  "berichtsdatum quarterend reportdate navdate bewertungsstichtag periodendedate",
+    "currency": "currency ccy curr currencycode waehrung whrg fundcurrency",
+    "commitment": "commitment totalcommitment capitalcommitment commitmentamount zeichnungsbetrag kapitalzusage zusage "
+                  "committedcapital commitments gesamtzusage",
+    "contributions": "contributions cumulativecontributions paidin paidincapital cumulativepaidin cumulativecalled called "
+                     "calledcapital totalcontributions einzahlungen einzahlungenkumuliert abrufekumuliert "
+                     "kumulierteeinzahlungen drawn drawncapital contributedcapital capitalcalled itdcontributions",
+    "distributions": "distributions cumulativedistributions totaldistributions cumulativedistributed distributed "
+                     "ausschuettungen ausschuettungenkumuliert kumulierteausschuettungen itddistributions",
+    "nav": "nav closingnav endingnav netassetvalue closingcapitalaccount endingcapitalaccount capitalaccount navende "
+           "nettoinventarwert closingbalance endingbalance navclose fairvalue endnav",
+    "unfunded": "unfunded unfundedcommitment remainingcommitment uncalled uncalledcommitment offenezusage nichtabgerufen "
+                "restzusage outstandingcommitment opencommitment unfundedamount",
+    "opening_nav": "openingnav beginningnav startnav openingcapitalaccount beginningcapitalaccount navanfang anfangsnav "
+                   "openingbalance beginningbalance priornav startingnav",
+    "period_contributions": "periodcontributions contributionsperiod contributionsintheperiod calledinperiod periodcalls "
+                            "qtdcontributions contributionsqtd einzahlungenperiode periodeneinzahlungen "
+                            "capitalcalledinperiod contributionsthisperiod quartercontributions",
+    "period_distributions": "perioddistributions distributionsperiod distributionsintheperiod distributedinperiod "
+                            "qtddistributions distributionsqtd ausschuettungenperiode periodenausschuettungen "
+                            "distributionsthisperiod quarterdistributions",
+    "period_gains": "periodgains gains netgain netgainloss gainloss investmentgainloss unrealisedgain unrealizedgain "
+                    "valuechange wertaenderung wertaenderungperiode ergebnis periodenergebnis performance netincome pnl "
+                    "profitloss gainslosses changeinvalue periodgainloss",
+    "recallable_distributions": "recallabledistributions recallable recallabledist recallableamount "
+                                "rueckrufbareausschuettungen wiederabrufbar",
+}
+_LOOKUP = {syn: target for target, words in SYNONYMS.items() for syn in words.split()}
+
+
+def norm(header: str) -> str:
+    h = header.lower()
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):
+        h = h.replace(a, b)
+    return re.sub(r"[^a-z0-9]", "", h)
+
+
+def text(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, datetime):
+        return v.date().isoformat() if v.time() == datetime.min.time() else v.isoformat()
+    if isinstance(v, date):
+        return v.isoformat()
+    return str(v).strip()
+
+
+def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, dict]]]:
+    """Headers and data rows as (1-based row number, {header: cell}). Raises ValueError on a file it cannot read."""
+    if filename.lower().endswith(".xlsx"):
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            raw = [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)]
+            wb.close()
+        except Exception as e:
+            raise ValueError(f"Could not read the .xlsx file ({type(e).__name__}).") from None
+    else:
+        try:
+            s = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            s = data.decode("cp1252", errors="replace")
+        first = s.split("\n", 1)[0]
+        delim = max(",;\t|", key=first.count)
+        raw = list(csv.reader(io.StringIO(s), delimiter=delim))
+    blank = lambda r: all(text(c) == "" for c in r)
+    while raw and blank(raw[0]):
+        raw.pop(0)
+    if not raw:
+        raise ValueError("The file is empty.")
+    cols = [(i, text(h)) for i, h in enumerate(raw[0]) if text(h)]
+    headers = [h for _, h in cols]
+    if not headers:
+        raise ValueError("The first row has no column headers.")
+    if len(set(headers)) != len(headers):
+        raise ValueError("Two columns have the same header.")
+    rows = [(n, {h: (r[i] if i < len(r) else None) for i, h in cols})
+            for n, r in enumerate(raw[1:], 1) if not blank(r)]
+    return headers, rows
+
+
+def parse_money(v, dec: str) -> Decimal:
+    if isinstance(v, bool):
+        raise ValueError
+    if isinstance(v, (int, float)):
+        return Decimal(str(v))
+    s = text(v)
+    neg = s.startswith("(") and s.endswith(")")
+    s = re.sub(r"[\s\u00a0'’$€£¥]|^[A-Z]{3}|[A-Z]{3}$", "", s.strip("()"))
+    s = s.replace("," if dec == "." else ".", "")
+    if dec == ",":
+        s = s.replace(",", ".")
+    if not re.fullmatch(r"[+-]?\d+(\.\d+)?", s):
+        raise ValueError
+    d = Decimal(s)
+    return -d if neg else d
+
+
+def parse_date(v, fmt: str) -> date:
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    return datetime.strptime(text(v), fmt).date()
+
+
+def date_format_ok(fmt: str) -> bool:
+    try:
+        return "%" in fmt and datetime.strptime(date(2026, 3, 31).strftime(fmt), fmt).date() == date(2026, 3, 31)
+    except ValueError:
+        return False
+
+
+def money_str(d) -> str:
+    return str(Decimal(d).quantize(Decimal("0.01")))
+
+
+def check_row(cells: dict, mapping: dict, date_format: str, dec: str) -> tuple[dict, list[tuple[str, str]]]:
+    """Parsed values and problems as (rule code, reason). R5 (duplicates) needs file and tenant state: the caller adds it."""
+    src = {t: s for s, t in mapping.items() if t}
+    v, problems = {}, []
+    label = lambda f: f.replace("_", " ")
+
+    def bad(code, msg):
+        problems.append((code, msg))
+
+    for f in ("fund_name", "lp_name", "currency"):
+        s = text(cells.get(src.get(f)))
+        if s:
+            v[f] = s.upper() if f == "currency" else s
+        else:
+            bad("R0_parse", f"{label(f).capitalize()} is blank.")
+    raw = cells.get(src.get("as_of_date"))
+    try:
+        v["as_of_date"] = parse_date(raw, date_format)
+    except (ValueError, TypeError):
+        bad("R0_parse", f"As of date '{text(raw)}' does not match the format {date_format}.")
+    for f in MONEY:
+        raw = cells.get(src.get(f)) if src.get(f) else None
+        if f == "recallable_distributions" and text(raw) == "":
+            v[f] = Decimal(0)
+            continue
+        try:
+            v[f] = parse_money(raw, dec)
+        except (ValueError, InvalidOperation):
+            bad("R0_parse", f"{label(f).capitalize()} is blank." if text(raw) == "" else
+                f"{label(f).capitalize()} '{text(raw)}' is not a number.")
+    has = lambda *fs: all(f in v for f in fs)
+    if has("opening_nav", "period_contributions", "period_distributions", "period_gains", "nav"):
+        want = v["opening_nav"] + v["period_contributions"] - v["period_distributions"] + v["period_gains"]
+        if abs(want - v["nav"]) > TOLERANCE:
+            bad("R1_roll_forward", f"Roll-forward is off by {money_str(v['nav'] - want)}: opening NAV + contributions - "
+                                   f"distributions + gains = {money_str(want)}, but NAV is {money_str(v['nav'])}.")
+    if has("commitment", "contributions", "recallable_distributions", "unfunded"):
+        want = v["commitment"] - v["contributions"] + v["recallable_distributions"]
+        if abs(want - v["unfunded"]) > TOLERANCE:
+            bad("R2_unfunded", f"Unfunded is off by {money_str(v['unfunded'] - want)}: commitment - contributions + "
+                               f"recallable = {money_str(want)}, but unfunded is {money_str(v['unfunded'])}.")
+    if "as_of_date" in v and (v["as_of_date"].month, v["as_of_date"].day) not in QUARTER_ENDS:
+        bad("R3_quarter_end", f"As of date {v['as_of_date'].isoformat()} is not a quarter end.")
+    if "currency" in v and v["currency"] not in CURRENCIES:
+        bad("R4_currency", f"Currency '{v['currency']}' is not one we accept.")
+    for f in ("commitment", "contributions", "distributions", "nav"):
+        if f in v and v[f] < 0:
+            bad("R6_negative", f"{label(f).capitalize()} is negative ({money_str(v[f])}).")
+    return v, problems
+
+
+# ---- mapping suggestion ----
+
+def _guess_date_format(values: list) -> str:
+    strs = [text(x) for x in values if text(x) and not isinstance(x, (date, datetime))]
+    for fmt in DATE_FORMATS:
+        try:
+            for s in strs:
+                datetime.strptime(s, fmt)
+            return fmt
+        except ValueError:
+            continue
+    return DATE_FORMATS[0]
+
+
+def _guess_decimal(values: list) -> str:
+    votes = {".": 0, ",": 0}
+    for x in values:
+        if not isinstance(x, str):
+            continue
+        s = re.sub(r"[^\d.,]", "", x)
+        last = max(s.rfind("."), s.rfind(","))
+        if last < 0:
+            continue
+        sep, tail = s[last], len(s) - last - 1
+        if s.count(sep) > 1 or tail == 3:  # repeated or 3 digits after: a thousands separator
+            votes["," if sep == "." else "."] += 1
+        else:
+            votes[sep] += 1
+    return "," if votes[","] > votes["."] else "."
+
+
+def heuristic_suggest(headers: list[str], sample: list[dict]) -> dict:
+    scored = []
+    for h in headers:
+        n = norm(h)
+        if n in _LOOKUP:
+            scored.append((1.0, h, _LOOKUP[n]))
+        elif m := difflib.get_close_matches(n, list(_LOOKUP), n=1, cutoff=0.8):
+            scored.append((difflib.SequenceMatcher(None, n, m[0]).ratio(), h, _LOOKUP[m[0]]))
+    mapping, used = {h: None for h in headers}, set()
+    for _, h, t in sorted(scored, key=lambda x: -x[0]):
+        if t not in used:
+            mapping[h], used = t, used | {t}
+    col = lambda t: [r.get(h) for h, tt in mapping.items() if tt == t for r in sample]
+    return {"mapping": mapping, "date_format": _guess_date_format(col("as_of_date")),
+            "decimal": _guess_decimal([x for f in MONEY for x in col(f)]), "suggested_by": "heuristic"}
+
+
+def llm_suggest(api_key: str, base_url: str, model: str, headers: list[str], sample: list[dict]) -> dict | None:
+    """Ask an OpenAI-compatible model. Only headers and up to 3 sample rows leave the app; the answer is checked."""
+    rows = [[text(r.get(h)) for h in headers] for r in sample[:3]]
+    prompt = ("Map these spreadsheet columns from a private-fund capital account statement to target fields. "
+              f"Targets: {FIELDS}. Reply with JSON only: {{\"mapping\": {{header: target or null}}, "
+              "\"date_format\": python strptime format, \"decimal\": \".\" or \",\"}}.\n"
+              f"Headers: {json.dumps(headers)}\nSample rows: {json.dumps(rows)}")
+    r = httpx.post(f"{base_url.rstrip('/')}/chat/completions", timeout=20,
+                   headers={"Authorization": f"Bearer {api_key}"},
+                   json={"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+                         "messages": [{"role": "user", "content": prompt}]})
+    r.raise_for_status()
+    out = json.loads(r.json()["choices"][0]["message"]["content"])
+    m, fmt, dec = out.get("mapping"), out.get("date_format"), out.get("decimal")
+    if not isinstance(m, dict) or dec not in (".", ",") or not isinstance(fmt, str) or not date_format_ok(fmt):
+        return None
+    mapping, used = {h: None for h in headers}, set()
+    for h, t in m.items():
+        if h in mapping and t in FIELDS and t not in used:
+            mapping[h], used = t, used | {t}
+    dates = [r.get(h) for r in sample for h, t in mapping.items() if t == "as_of_date"]
+    try:
+        [datetime.strptime(text(s), fmt) for s in dates if text(s) and not isinstance(s, (date, datetime))]
+    except ValueError:
+        return None
+    return {"mapping": mapping, "date_format": fmt, "decimal": dec, "suggested_by": "llm"}

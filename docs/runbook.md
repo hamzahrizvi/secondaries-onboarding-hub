@@ -1,0 +1,38 @@
+# Runbook
+
+## A statement failed validation
+
+1. Open **Exceptions**. Each row shows file number / row number, the fund and LP, and the rule codes.
+   Hover a code for the reason, e.g. "Roll-forward is off by 25000.00 ...".
+2. Work out which side is wrong:
+   - **R0 parse**: a blank or unreadable value. Check the raw cell (hover the fund name). If a whole column
+     fails, the mapping is probably wrong (wrong column, wrong date format or decimal mark), see below.
+   - **R1 roll-forward**, **R2 unfunded**: the administrator's numbers do not add up. Ask the administrator
+     for a corrected statement; do not edit figures in the hub.
+   - **R3 quarter end**: an off-cycle statement or a typo in the date. Confirm with the administrator.
+   - **R4 currency**: a currency outside the accepted list or a typo.
+   - **R5 duplicate**: the same fund, LP and date already loaded (earlier in the file or from another file).
+     Usually a resend; resolve with a note saying which statement holds the row.
+   - **R6 negative**: commitment, contributions, distributions or NAV below zero; almost always a sign error.
+3. If the administrator sends a corrected file, upload it. Rows already loaded come back as R5 (they are not
+   double counted); the corrected rows load.
+4. Resolve the exception with a note that says what you checked and with whom ("Larchwick confirmed NAV,
+   corrected file 14 loaded"). The note and your name go to the audit log. Resolving does not load the row.
+5. Check **Audit**: the chain badge should read "chain ok". If it says "broken at N", stop and escalate: an
+   entry was edited or removed outside the app.
+
+## A client's administrator changed its columns
+
+What happens: on upload the hub looks for the saved mapping for this client and administrator. If any mapped
+column is missing from the new file, the file is not processed; it shows as **needs mapping** with a fresh
+suggestion. Added columns alone do not trigger this (they are ignored).
+
+1. Open **Mapping**, pick the file. Check every row's field, the date format and the decimal mark against
+   the sample values shown beside each column.
+2. Confirm. The new mapping replaces the old one for this administrator and the file is processed.
+3. Look at **Exceptions** for that file. A burst of R0 on one field means a wrong date format or decimal mark;
+   a burst of R1 or R2 often means two money columns are swapped.
+4. A processed file cannot be mapped again (the API answers 409) and there is no "unload" in this version.
+   If a wrong mapping loaded rows that passed every check, escalate to an admin before anyone uses the
+   positions: the fix today is a manual database change, which the audit log will not cover.
+5. If the administrator renamed itself, upload under the new name; it starts with no saved mapping.

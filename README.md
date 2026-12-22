@@ -1,0 +1,90 @@
+# Secondaries Onboarding Hub
+
+Fund administrators send capital account statements in their own layouts. The hub:
+
+1. takes a `.csv` or `.xlsx` statement and the administrator's name,
+2. suggests how its columns map to one standard schema (synonym table plus fuzzy match, or an LLM if a key is set;
+   the LLM only ever sees the headers and up to 3 sample rows),
+3. lets a person confirm the mapping, then saves it for that client and administrator so the next file loads
+   without asking,
+4. checks every row with coded rules (roll-forward, unfunded, quarter-end, currency, duplicates, negatives, parse),
+5. keeps failed rows in an exceptions queue with the reason until someone resolves them with a note,
+6. serves clean positions over a REST API and a signed webhook, per client tenant, behind login with roles,
+7. writes every upload, mapping decision and resolution to a hash-chained audit log.
+
+## Run
+
+```
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements.txt
+HUB_DEV_LOGIN=1 .venv/Scripts/python -m uvicorn hub.main:app --port 8020
+```
+
+Open http://localhost:8020, sign in with any user and client name, pick a role.
+`HUB_DEV_LOGIN=1` turns on the name-only sign-in; never set it in production.
+
+Environment:
+
+| Variable | Use |
+|---|---|
+| `HUB_DB` | SQLite file (default `hub.db`) |
+| `HUB_DEV_LOGIN=1` | enable `POST /auth/dev-login` |
+| `HUB_SESSION_SECRET` | cookie signing key; set it, or sessions end on every restart |
+| `HUB_HTTPS_ONLY=1` | session cookie only over https |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | turn on SSO (code flow with PKCE) |
+| `OIDC_TENANT_CLAIM` | claim that names the client (default `tid`) |
+| `OIDC_REDIRECT_URI` | callback URL if the app sits behind a proxy |
+| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | optional LLM mapping suggestions (OpenAI-compatible) |
+
+## Load the samples
+
+`samples/` holds three files from invented administrators:
+
+| File | Administrator | Layout | Broken on purpose |
+|---|---|---|---|
+| `larchwick_fund_services_2026Q2.csv` | Larchwick Fund Services | English headers, ISO dates, USD, `(1,234.00)` negatives | one roll-forward off by 25,000 (R1) |
+| `brennwald_fondsverwaltung_2026Q2.csv` | Brennwald Fondsverwaltung | German headers, `;` separated, `dd.mm.yyyy`, EUR, decimal comma | a 15 May date (R3), an unfunded figure off (R2) |
+| `saltmarsh_administration_2026Q1.xlsx` | Saltmarsh Administration | Excel dates and numbers, GBP | one row repeated (R5) |
+
+In the UI: Upload tab, type the administrator name, pick the file, Upload, then Confirm on the Mapping tab.
+Upload the same administrator's next file and it loads straight away.
+
+From a script:
+
+```python
+import httpx
+c = httpx.Client(base_url="http://localhost:8020")
+c.post("/auth/dev-login", json={"user": "ana", "tenant": "acme", "role": "analyst"})
+r = c.post("/api/statements", data={"administrator": "Larchwick Fund Services"},
+           files={"file": open("samples/larchwick_fund_services_2026Q2.csv", "rb")}).json()
+if r["status"] == "needs_mapping":
+    r = c.post(f"/api/statements/{r['id']}/mapping", json=r["suggestion"]).json()
+print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ...}
+```
+
+## API
+
+| Route | Role | Does |
+|---|---|---|
+| `POST /auth/dev-login`, `GET /auth/me`, `POST /auth/logout` | | session |
+| `GET /auth/login`, `GET /auth/callback` | | SSO |
+| `GET /api/schema` | any | target fields |
+| `POST /api/statements` | admin, analyst | upload (multipart `file`, `administrator`) |
+| `GET /api/statements`, `GET /api/statements/{id}` | any | files, newest first |
+| `POST /api/statements/{id}/mapping` | admin, analyst | confirm mapping, save it, process |
+| `GET /api/positions?fund=` | any | clean rows |
+| `GET /api/portfolio` | any | latest row per fund and LP |
+| `GET /api/exceptions?status=open\|resolved` | any | failed rows |
+| `POST /api/exceptions/{id}/resolve` | admin, analyst | close with a note |
+| `POST/GET /api/webhooks`, `DELETE /api/webhooks/{id}` | admin | `statement.processed` events, `X-Hub-Signature-256` HMAC |
+| `GET /api/audit`, `GET /api/audit/verify` | any | own entries, whole-chain check |
+
+Another client's object always answers 404.
+
+## Tests
+
+```
+.venv/Scripts/python -m pytest -q
+```
+
+See `docs/architecture.md`, `docs/security_questionnaire.md` and `docs/runbook.md`.
