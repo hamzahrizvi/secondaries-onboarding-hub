@@ -47,6 +47,7 @@
       <a class="tab m-hide" data-t="approvals" href="#approvals" data-tip="Mapping changes waiting for a second person" hidden><i data-ic="people"></i>Approvals<span class="count" id="apCount" hidden></span></a>
       <div class="nav-label">View</div>
       <a class="tab" data-t="portfolio" href="#portfolio" data-tip="Latest position per fund and LP"><i data-ic="insights"></i>Portfolio</a>
+      <a class="tab m-hide" data-t="pricing" href="#pricing" data-tip="Roll NAV forward and price a bid"><i data-ic="tag"></i>Pricing</a>
       <a class="tab m-hide" data-t="monitoring" href="#monitoring" data-tip="How intake is going"><i data-ic="pulse"></i>Monitoring</a>
       <div class="nav-label">Advanced</div>
       <a class="tab m-hide" data-t="audit" href="#audit" data-tip="Every action, hash-chained"><i data-ic="shield"></i>Audit</a>
@@ -123,6 +124,37 @@
         <div class="glass fill">
           <div class="thead"><span class="mid">Fund and LP</span><span class="c">As of</span><span class="amt">NAV</span></div>
           <div class="scroll" id="pfRows"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="t-pricing">
+      <div class="head"><div class="title"><h1>Pricing</h1><p class="sub" id="prSub">NAV at a reference date, rolled forward to closing with actual cash flows only.</p></div>
+        <div class="chips pr-only" id="prView"><i class="glide"></i><button class="chip on" data-v="roll">Roll-forward</button><button class="chip" data-v="bid">Bid</button></div></div>
+      <div class="pr-bar">
+        <select class="field small" id="prInt" aria-label="Fund interest"></select>
+        <select class="field small" id="prRef" aria-label="Reference date" data-tip="Reference date: the quarter-end NAV the bid is a % of"></select>
+        <input class="field small" type="date" id="prClose" aria-label="Closing date" data-tip="Closing date: cash flows up to this day count">
+      </div>
+      <div class="body pr-cols" id="prCols" data-v="roll">
+        <div class="pr-col pr-roll">
+          <div class="glass fall" id="prFall"></div>
+          <div class="glass fill"><h2>Cash flows since<span class="right"><button class="btn glassy small needs-write" id="prAdd" type="button" data-tip="Add a capital call or distribution from a notice"><i data-ic="add"></i>Notice</button></span></h2>
+            <div class="scroll" id="prFlows"></div></div>
+        </div>
+        <div class="pr-col pr-bid">
+          <form class="glass bid-form" id="bidForm">
+            <div class="bid-in"><input class="field small" name="bidder" placeholder="Bidder" maxlength="120" required aria-label="Bidder">
+              <label class="pct"><input class="field small" name="pct" inputmode="decimal" placeholder="92.5" required aria-label="Bid as % of NAV"><span>% of NAV</span></label></div>
+            <div class="bid-out">
+              <div><span class="micro">Price at reference</span><b id="bdPrice">–</b></div>
+              <div><span class="micro">Settlement price</span><b id="bdSettle" data-tip="Price at reference + calls since - distributions since">–</b></div>
+              <div><span class="micro">Total exposure</span><b id="bdExp" data-tip="Settlement price + unfunded at close">–</b></div>
+              <div><span class="micro">Implied % of adj. NAV</span><b id="bdImp" data-tip="Settlement price / adjusted NAV: compares bids on different reference dates">–</b></div>
+            </div>
+            <button class="btn white small full needs-write" type="submit"><i data-ic="check"></i>Save bid</button>
+          </form>
+          <div class="glass fill"><h2>Bids, best first</h2><div class="scroll" id="prBids"></div></div>
         </div>
       </div>
     </section>

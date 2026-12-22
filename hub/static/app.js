@@ -39,6 +39,8 @@ const PATHS = {
   chevron: "M9 18l6-6-6-6",
   back: "M19 12H5M12 19l-7-7 7-7",
   copy: "M9 9h11v11H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1",
+  tag: "M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82zM7 7h.01",
+  coin: O + "M15 9.5c-.5-1-1.6-1.5-3-1.5-1.7 0-3 .8-3 2s1.3 1.7 3 2 3 .8 3 2-1.3 2-3 2c-1.4 0-2.5-.5-3-1.5M12 6v2M12 16v2",
 };
 const ic = name => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="${PATHS[name] || PATHS.file}"/></svg>`;
 const label = a => [...a.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join("").trim();
@@ -102,7 +104,7 @@ function glide(box) {
   for (const [k, v] of [["t", on.offsetTop], ["l", on.offsetLeft], ["r", box.clientWidth - on.offsetLeft - on.offsetWidth], ["b", box.clientHeight - on.offsetTop - on.offsetHeight]])
     box.style.setProperty("--g" + k, v + "px");
 }
-addEventListener("resize", () => { glide($(".nav")); glide($("#exStatus")); });
+addEventListener("resize", () => { glide($(".nav")); glide($("#exStatus")); glide($("#prView")); });
 
 // ---- sheets (dark glass, never alert or confirm) ----
 const sheet = $("#sheet");
@@ -180,7 +182,7 @@ async function signOut() { await api("/auth/logout", {method: "POST"}).catch(() 
 $("#logout").onclick = signOut;
 
 // ---- pages ----
-const loaders = {upload: loadUpload, mapping: loadMapping, exceptions: loadExceptions, approvals: loadApprovals, portfolio: loadPortfolio,
+const loaders = {upload: loadUpload, mapping: loadMapping, exceptions: loadExceptions, approvals: loadApprovals, portfolio: loadPortfolio, pricing: loadPricing,
                  monitoring: loadMonitoring, audit: loadAudit, webhooks: loadWebhooks, settings: loadSettings};
 const allowed = t => loaders[t] && !$(`.tab[data-t="${t}"]`).hidden;
 function go(t) { if (location.hash === "#" + t) show(t); else location.hash = t; }
@@ -368,6 +370,131 @@ async function loadPortfolio() {
     || `<p class="empty">No positions yet. Load a file and its clean rows appear here.</p>`;
   stagger($("#pfRows"));
 }
+
+// Pricing: roll NAV forward from a reference date to closing, then price bids as % of that NAV
+const ikey = s => String(s).split(/\s+/).filter(Boolean).join(" ").toLowerCase();
+let interests = [], prRf = null;
+const prIt = () => interests.find(i => i.key === $("#prInt").value);
+const money = s => s == null ? "–" : Number(s).toLocaleString("en-GB", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+async function loadPricing() {
+  glide($("#prView"));
+  const [pos, allBids] = await Promise.all([api("/api/positions"), api("/api/bids")]), by = new Map();
+  pos.forEach(p => {
+    const key = ikey(p.fund_name) + "|" + ikey(p.lp_name);
+    const e = by.get(key) || {key, fund: p.fund_name, lp: p.lp_name, dates: new Set()};
+    e.dates.add(p.as_of_date); by.set(key, e);
+  });
+  interests = [...by.values()].map(e => ({...e, dates: [...e.dates].sort().reverse()})).sort((a, b) => (a.fund + a.lp).localeCompare(b.fund + b.lp));
+  const was = $("#prInt").value;
+  $("#prInt").innerHTML = interests.map(i => `<option value="${esc(i.key)}">${esc(i.fund)} · ${esc(i.lp)}</option>`).join("") || `<option value="">No positions loaded yet</option>`;
+  // keep the choice; else the interest bid on last; else the first with two quarters loaded, so there is something to roll forward
+  const last = allBids.reduce((a, b) => (!a || b.id > a.id ? b : a), null), lastKey = last && ikey(last.fund_name) + "|" + ikey(last.lp_name);
+  $("#prInt").value = [was, lastKey].find(k => interests.some(i => i.key === k)) || (interests.find(i => i.dates.length > 1) || interests[0] || {key: ""}).key;
+  if (!$("#prClose").value) $("#prClose").value = new Date().toISOString().slice(0, 10);
+  prDates(true);
+  await renderPricing();
+}
+function prDates(reset) {
+  const it = prIt(), was = $("#prRef").value;
+  $("#prRef").innerHTML = it ? it.dates.map(d => `<option>${d}</option>`).join("") : "";
+  if (it) $("#prRef").value = !reset && it.dates.includes(was) ? was : it.dates[Math.min(1, it.dates.length - 1)];
+  $("#prClose").min = $("#prRef").value || "";
+}
+async function renderPricing() {
+  const it = prIt(), write = me.role !== "read_only";
+  $$("#bidForm input, #bidForm button, #prAdd").forEach(el => el.disabled = !it || !write);
+  if (!it) {
+    prRf = null;
+    $("#prFall").innerHTML = `<p class="empty">Load a statement and its positions can be priced here.</p>`;
+    $("#prFlows").innerHTML = $("#prBids").innerHTML = ""; bidCalc(); return;
+  }
+  const q = new URLSearchParams({fund: it.fund, lp: it.lp, reference_date: $("#prRef").value, close_date: $("#prClose").value});
+  let bids;
+  try { [prRf, bids] = await Promise.all([api("/api/rollforward?" + q), api(`/api/bids?${new URLSearchParams({fund: it.fund, lp: it.lp})}`)]); }
+  catch (err) { prRf = null; bidCalc(); throw err; }
+  const r = prRf, n = k => Number(r[k]);
+  const top = Math.max(n("nav_reference"), n("nav_reference") + n("calls_since"), n("adjusted_nav"), 1);
+  const pc = v => Math.max(0, v / top * 100) + "%";
+  const was = Object.fromEntries($$("#prFall .v").map(e => [e.dataset.k, e.dataset.v]));  // count on from the figure shown, not from 0
+  const row = (op, k, v, bar, cls = "") => `<div class="fall-row ${cls}"><span class="op">${op}</span><span class="k">${k}</span><span class="v" data-k="${k}" data-v="${was[k] || 0}" data-n="${v}">${money(was[k] || 0)}</span>${bar || ""}</div>`;
+  const bar = (cls, a, w) => `<span class="bar ${cls}"><i data-a="${pc(a)}" data-w="${pc(w)}"></i></span>`;
+  $("#prFall").innerHTML = `<span class="micro">${esc(r.currency)} · ${r.reference_date} to ${r.close_date}</span>` +
+    row("", "NAV at reference", r.nav_reference, bar("", 0, n("nav_reference"))) +
+    row("+", "Calls since", r.calls_since, bar("up", n("nav_reference"), n("calls_since"))) +
+    row("−", "Distributions since", r.distributions_since, bar("down", n("nav_reference") + n("calls_since") - n("distributions_since"), n("distributions_since"))) +
+    row("=", "Adjusted NAV", r.adjusted_nav, bar("sum", 0, n("adjusted_nav")), "total") +
+    row("", "Unfunded at close", r.unfunded_close, "", "foot") +
+    r.warnings.map(w => `<p class="warn" data-tip="${esc(w)}">${ic("warning")} ${esc(w.split(":")[0])}</p>`).join("");
+  requestAnimationFrame(() => $$("#prFall .bar i").forEach(i => { i.style.setProperty("--a", i.dataset.a); i.style.setProperty("--w", i.dataset.w); }));
+  $$("#prFall .v[data-n]").forEach(el => countUp(el, Number(el.dataset.n), money));
+  $("#prFlows").innerHTML = r.flows.map(f => {
+    const stmt = f.source.startsWith("statement:");
+    return `<div class="tr">${state(stmt ? "file" : "coin", stmt ? "info" : "", stmt ? `From statement file ${f.source.split(":")[1]}` : `From a notice entered here (${f.source})`)}
+      <span class="mid"><b>${f.type === "call" ? "Capital call" : "Distribution"}</b><small>${f.date} · ${esc(f.source)}</small></span>
+      <span class="amt">${f.type === "call" ? "+" : "−"}${money(f.amount)}</span></div>`;
+  }).join("") || `<p class="empty">No calls or distributions between the reference date and closing.</p>`;
+  $("#prBids").innerHTML = bids.map((b, i) => `<div class="tr">${i === 0 && b.implied_pct_of_adjusted_nav ? state("check", "ok", "Best bid") : state("tag", "", "Bid")}
+      <span class="mid"><b>${esc(b.bidder)}</b><small>${esc(b.pct_of_nav)}% of NAV at ${b.reference_date} · settles ${money(b.settlement_price)}</small></span>
+      <span class="amt" data-tip="Implied % of adjusted NAV">${b.implied_pct_of_adjusted_nav == null ? "–" : b.implied_pct_of_adjusted_nav + "%"}</span></div>`).join("")
+    || `<p class="empty">No bids yet for this interest.</p>`;
+  stagger($("#prFlows")); stagger($("#prBids"));
+  bidCalc();
+}
+// Live figures while typing, in whole cents with BigInt so they match the server; the saved bid is the server's.
+const cents = s => BigInt(Number(s).toFixed(2).replace(".", ""));
+const half = (a, b) => a >= 0n ? (a + b / 2n) / b : -((-a + b / 2n) / b);
+const fromCents = c => money(Number(c) / 100);
+function bidCalc() {
+  const raw = $('#bidForm [name=pct]').value.trim(), m = raw.match(/^(\d{1,3})(?:\.(\d{1,4}))?$/);
+  const p4 = m ? BigInt(m[1]) * 10000n + BigInt((m[2] || "").padEnd(4, "0") || "0") : null;
+  const ok = prRf && p4 !== null && p4 > 0n && p4 <= 2000000n;
+  if (!ok) { ["#bdPrice", "#bdSettle", "#bdExp", "#bdImp"].forEach(id => $(id).textContent = "–"); return; }
+  const price = half(cents(prRf.nav_reference) * p4, 1000000n);
+  const settle = price + cents(prRf.calls_since) - cents(prRf.distributions_since);
+  const adj = cents(prRf.adjusted_nav);
+  $("#bdPrice").textContent = fromCents(price);
+  $("#bdSettle").textContent = fromCents(settle);
+  $("#bdExp").textContent = fromCents(settle + cents(prRf.unfunded_close));
+  $("#bdImp").textContent = adj > 0n ? (Number(settle) / Number(adj) * 100).toFixed(2) + "%" : "–";
+}
+$('#bidForm [name=pct]').oninput = bidCalc;
+$("#prInt").onchange = () => { prDates(true); renderPricing().catch(fail); };
+$("#prRef").onchange = () => { $("#prClose").min = $("#prRef").value; renderPricing().catch(fail); };
+$("#prClose").onchange = () => renderPricing().catch(fail);
+$$("#prView .chip").forEach(c => c.onclick = () => {
+  $$("#prView .chip").forEach(x => x.classList.toggle("on", x === c));
+  $("#prCols").dataset.v = c.dataset.v; glide($("#prView"));
+});
+$("#bidForm").onsubmit = async e => {
+  e.preventDefault();
+  const it = prIt(), f = e.target;
+  try {
+    const b = await api("/api/bids", {method: "POST", json: {fund_name: it.fund, lp_name: it.lp, reference_date: $("#prRef").value,
+      close_date: $("#prClose").value, bidder: f.bidder.value, pct_of_nav: f.pct.value.trim()}});
+    toast(`Bid saved: settles at ${money(b.settlement_price)}, ${b.implied_pct_of_adjusted_nav ?? "–"}% of adjusted NAV.`);
+    f.reset(); renderPricing().catch(fail);
+  } catch (err) { fail(err); }
+};
+$("#prAdd").onclick = () => {
+  const it = prIt(); if (!it) return;
+  const after = new Date(Date.parse(it.dates[0]) + 86400000).toISOString().slice(0, 10);
+  const body = openSheet("Add a notice", `<p class="dim">A capital call or distribution notice dated after the latest statement (${it.dates[0]}) for ${esc(it.fund)} · ${esc(it.lp)}.</p>
+    <form id="cfForm" class="form-grid">
+      <div><label class="label" for="cfType">Type</label><select class="field" id="cfType" name="type"><option value="call">Capital call</option><option value="distribution">Distribution</option></select></div>
+      <div><label class="label" for="cfDate">Date</label><input class="field" type="date" id="cfDate" name="date" min="${after}" value="${after}" required></div>
+      <div class="wide"><label class="label" for="cfAmt">Amount</label><input class="field" id="cfAmt" name="amount" inputmode="decimal" placeholder="250000.00" required></div>
+      <div class="wide"><label class="label" for="cfNote">Note</label><input class="field" id="cfNote" name="note" maxlength="2000" placeholder="Notice reference"></div>
+      <div class="wide row2"><button class="btn white" type="submit">${ic("add")}Add notice</button></div></form>`);
+  $("#cfForm", body).onsubmit = async e => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      await api("/api/cashflows", {method: "POST", json: {fund_name: it.fund, lp_name: it.lp, date: f.date.value, type: f.type.value,
+        amount: f.amount.value.replace(/[,\s]/g, ""), note: f.note.value}});
+      sheet.close(); toast("Notice added."); renderPricing().catch(fail);
+    } catch (err) { fail(err); }
+  };
+};
 
 // Monitoring
 const secs = s => s == null ? "–" : s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;

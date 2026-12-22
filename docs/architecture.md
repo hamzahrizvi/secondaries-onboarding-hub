@@ -62,6 +62,13 @@ workers. While a client's intake is paused, payloads wait in `held_hooks` and go
 **Request ids.** Middleware gives every request an id, returns it in `X-Request-ID` and error bodies, and puts it
 in a context variable that the audit writer adds to each entry (and into the entry's hash).
 
+**Pricing.** `hub/pricing.py` is pure Decimal maths with no I/O. The routes gather one interest's positions
+(fund and LP matched ignoring case and extra spaces) and its manual notices from the `cashflows` table, call
+`roll_forward` and `price_bid`, and pass their half-up 2-dp strings through unchanged. A saved bid is stored
+whole in `bids` as computed at that moment, so later notices or statements do not rewrite it. Adding a notice
+and saving a bid are audited (`cashflow_added`, `bid_saved`). An interest's rows are filtered in Python; normalised
+key columns with an index are the step up if one client holds many thousands of positions.
+
 **Limits.** One process-wide lock serialises database work; it is released as soon as a handler returns.
 That is fine for a handful of analysts; the step up is Postgres with row-level tenancy and a job queue for
 processing and webhooks. Three clients with slow receivers at once would fill 15 of the 16 webhook workers.

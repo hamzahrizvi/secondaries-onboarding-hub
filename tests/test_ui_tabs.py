@@ -71,7 +71,7 @@ def test_tab_links_history_and_fallback(page):
     pg.goto(pg.base + "/#portfolio")  # first load of a deep link while signed in
     on(pg, "portfolio")
 
-    for tab in ("upload", "mapping", "exceptions", "portfolio", "monitoring", "audit", "settings"):  # no page scroll at 646 x 742
+    for tab in ("upload", "mapping", "exceptions", "portfolio", "pricing", "monitoring", "audit", "settings"):  # no page scroll at 646 x 742
         pg.click(f'nav .tab[data-t="{tab}"]')
         on(pg, tab)
         assert pg.evaluate("document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth"), tab
@@ -119,4 +119,51 @@ def test_hold_to_confirm_and_switch(page):
     assert pg.get_attribute("#swTwo", "aria-checked") == "true"  # before the server has answered
     pg.locator(".toast.ok", has_text="Two people").wait_for()
     assert pg.is_visible('nav .tab[data-t="approvals"]')
+    assert pg.errors == []
+
+
+def test_pricing_live_bid_matches_saved(page):
+    """Two Larchwick quarters loaded: the waterfall shows the roll-forward, the bid readouts update while typing and
+    agree to the cent with what the server stores, a notice added in the sheet moves the adjusted NAV."""
+    import pathlib
+    import httpx
+    pg = page
+    pg.goto(pg.base + "/")
+    sign_in(pg)
+    cookies = {c["name"]: c["value"] for c in pg.context.cookies()}
+    with httpx.Client(base_url=pg.base, cookies=cookies) as c:
+        for q in ("2026Q2", "2026Q3"):
+            f = pathlib.Path(__file__).resolve().parent.parent / "samples" / f"larchwick_fund_services_{q}.csv"
+            j = c.post("/api/statements", files={"file": (f.name, f.read_bytes())}, data={"administrator": "Larchwick Fund Services"}).json()
+            if j["status"] == "needs_mapping":
+                j = c.post(f"/api/statements/{j['id']}/mapping", json=j["suggestion"]).json()
+            assert j["status"] == "processed", j
+    pg.click('nav .tab[data-t="pricing"]')
+    on(pg, "pricing")
+    pg.select_option("#prInt", label="Quillfield Growth Partners III · Ashwell County Pension Scheme")
+    pg.select_option("#prRef", "2026-06-30")
+    pg.fill("#prClose", "2026-12-31")
+    pg.dispatch_event("#prClose", "change")
+    pg.locator("#prFall", has_text="14,875,000.50").wait_for()  # 14,625,000.50 + 500k - 250k
+    assert pg.locator("#prFlows .tr").count() == 2
+
+    pg.click("#prView [data-v=bid]")  # 646 wide: one column, the toggle picks Bid
+    pg.fill("#bidForm [name=bidder]", "Harbour Lane")
+    pg.fill("#bidForm [name=pct]", "92.5")
+    assert pg.text_content("#bdSettle") == "13,778,125.46"
+    assert pg.text_content("#bdImp") == "92.63%"
+    pg.click("#bidForm button[type=submit]")
+    pg.locator(".toast.ok", has_text="Bid saved").wait_for()
+    pg.wait_for_selector("#prBids .tr")
+    assert "13,778,125.46" in pg.text_content("#prBids") and "92.63%" in pg.text_content("#prBids")
+    assert pg.evaluate("document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth")
+
+    pg.click("#prView [data-v=roll]")
+    pg.click("#prAdd")
+    pg.fill("#cfAmt", "120,000")
+    pg.fill("#cfDate", "2026-11-15")
+    pg.click("#cfForm button[type=submit]")
+    pg.locator(".toast.ok", has_text="Notice added").wait_for()
+    pg.locator("#prFall", has_text="14,995,000.50").wait_for()
+    assert "manual:" in pg.text_content("#prFlows")
     assert pg.errors == []

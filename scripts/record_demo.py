@@ -1,4 +1,4 @@
-"""Record a ~2 minute walkthrough of the hub to demo/demo.mp4.
+"""Record a ~2.5 minute walkthrough of the hub to demo/demo.mp4.
 
     .venv/Scripts/python -m pip install -r requirements-dev.txt
     .venv/Scripts/python scripts/record_demo.py            # headless; add --headed to watch
@@ -149,6 +149,22 @@ def main() -> None:
                 pause(3)
                 pg.click('#exStatus [data-s="resolved"]')
                 pause(3.5)
+
+                # Pricing: an interest with Q2 and Q3 loaded, priced off the Q2 NAV and rolled forward with the Q3 flows
+                pg.click('nav .tab[data-t="pricing"]')
+                pg.wait_for_selector("section#t-pricing.on")
+                pg.select_option("#prInt", label="Quillfield Growth Partners III · Ashwell County Pension Scheme")
+                pg.select_option("#prRef", "2026-06-30")
+                pg.locator("#prFall", has_text="14,875,000.50").wait_for()  # the waterfall counts up to the adjusted NAV
+                pause(5)
+                pg.click("#bidForm [name=bidder]")
+                pg.keyboard.type("Harbour Lane Secondaries", delay=40 * args.speed)
+                pg.click("#bidForm [name=pct]")
+                pg.keyboard.type("92.5", delay=180 * args.speed)  # readouts update with every key
+                pause(4)
+                pg.click("#bidForm button[type=submit]")
+                pg.locator(".toast.ok", has_text="Bid saved").last.wait_for()
+                pause(4)
 
                 pg.click('nav .tab[data-t="audit"]')
                 pg.wait_for_selector("#auChain .pill.ok")

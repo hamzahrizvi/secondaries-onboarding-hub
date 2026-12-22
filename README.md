@@ -95,11 +95,19 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `GET /api/audit`, `GET /api/audit/verify` | any | own entries, whole-chain check |
 | `GET /api/audit/export` | admin | zip: `audit.jsonl`, `verify.json`, `manifest.txt` (sha256 of each) |
 | `GET /api/monitoring` | any | straight-through rate, median time to load, exceptions per administrator, rules fired |
+| `GET /api/rollforward?fund=&lp=&reference_date=&close_date=` | any | NAV at a reference date rolled forward to closing with actual calls and distributions |
+| `POST /api/cashflows`, `GET /api/cashflows?fund=&lp=` | admin, analyst to add | call or distribution notices dated after the latest statement |
+| `POST /api/bids`, `GET /api/bids?fund=&lp=` | admin, analyst to add | bid as % of NAV: price at reference, settlement price, total exposure, implied % of adjusted NAV; listed best first |
 
 Every response carries `X-Request-ID`; errors are `{"detail", "request_id"}`. Uploads answer 423 while intake is
 paused, and an .xlsx that unpacks to more than 50 MB answers 413.
 
 Another client's object always answers 404.
+
+Pricing (`docs/work_order_4.md`): a fund interest is a fund and an LP, matched ignoring case and extra spaces. Only
+positions (rows that passed the rules) count. Money comes back as 2-dp strings rounded half-up; amounts and
+`pct_of_nav` may be sent as JSON strings or numbers. A notice dated on or before the interest's latest statement is
+refused (the statement already includes it).
 
 Page links work: `http://localhost:8020/#exceptions` opens Exceptions (after sign-in if needed), and back and
 forward move between pages.
@@ -121,7 +129,7 @@ See `docs/sso_setup.md` for Microsoft Entra ID and Auth0.
 ## Demo video
 
 ```
-.venv/Scripts/python scripts/record_demo.py      # about 2 minutes, writes demo/demo.mp4
+.venv/Scripts/python scripts/record_demo.py      # about 2.5 minutes, writes demo/demo.mp4
 ```
 
 Starts the hub on a fresh temporary database, signs in, uploads the four samples (three mappings confirmed,

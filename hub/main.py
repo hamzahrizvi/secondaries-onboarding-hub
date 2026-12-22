@@ -21,7 +21,8 @@ import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlparse
@@ -31,11 +32,11 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Respon
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, StrictFloat, StrictInt, StrictStr, StringConstraints
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import audit, ingest
+from . import audit, ingest, pricing
 from .oidc import OIDC
 
 log = logging.getLogger("hub")
@@ -88,6 +89,12 @@ CREATE TABLE IF NOT EXISTS audit (
   type TEXT NOT NULL, payload_json TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL, request_id TEXT);
 CREATE TABLE IF NOT EXISTS settings (
   tenant TEXT PRIMARY KEY, intake_paused INTEGER NOT NULL DEFAULT 0, two_person_mapping INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS cashflows (
+  id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, fund_name TEXT NOT NULL, lp_name TEXT NOT NULL, date TEXT NOT NULL,
+  type TEXT NOT NULL, amount TEXT NOT NULL, note TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bids (
+  id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, fund_name TEXT NOT NULL, lp_name TEXT NOT NULL,
+  body_json TEXT NOT NULL, implied TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS held_hooks (
   id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, actor TEXT NOT NULL, statement_id INTEGER NOT NULL,
   body BLOB NOT NULL, request_id TEXT);
@@ -205,6 +212,27 @@ class NoteIn(BaseModel):
     note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
 
 
+Amount = StrictStr | StrictInt | StrictFloat  # money and percentages may arrive as JSON strings or numbers
+
+
+class CashflowIn(BaseModel):
+    fund_name: Name
+    lp_name: Name
+    date: str
+    type: str
+    amount: Amount
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
+
+
+class BidIn(BaseModel):
+    fund_name: Name
+    lp_name: Name
+    reference_date: str
+    close_date: str | None = None
+    bidder: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
+    pct_of_nav: Amount
+
+
 class SettingsIn(BaseModel):
     intake_paused: bool | None = None
     two_person_mapping: bool | None = None
@@ -295,6 +323,70 @@ def statement_view(r) -> dict:
     if r["status"] == "awaiting_approval":
         out["pending"] = json.loads(r["pending_json"]) | {"submitted_by": r["pending_by"]}
     return out
+
+
+# ---- pricing (WO-4): one fund interest is a fund and an LP, matched ignoring case and extra spaces ----
+
+def ikey(s: str) -> str:
+    return " ".join(str(s).split()).casefold()
+
+
+def day(v, what: str) -> date:
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+            raise ValueError
+        return date.fromisoformat(v)
+    except (TypeError, ValueError):
+        raise HTTPException(422, f"{what} must be a date as YYYY-MM-DD.") from None
+
+
+def number(v, what: str) -> Decimal:
+    try:
+        d = Decimal(str(v)) if not isinstance(v, bool) else None
+    except InvalidOperation:
+        d = None
+    if d is None or not d.is_finite():
+        raise HTTPException(422, f"{what} must be a number.")
+    return Decimal(format(d, "f"))  # 1E+2 -> 100, so echoed values read normally
+
+
+def interest_positions(con, tenant: str, fund: str, lp: str) -> list[dict]:
+    """The interest's positions (rows that passed the rules), money as Decimal, as_of_date as a date."""
+    # ponytail: filters a tenant's positions in Python; add normalised key columns and an index if that grows large
+    out = []
+    for r in con.execute("SELECT * FROM positions WHERE tenant = ? ORDER BY id", (tenant,)):
+        if ikey(r["fund_name"]) == ikey(fund) and ikey(r["lp_name"]) == ikey(lp):
+            out.append({k: r[k] for k in ("id", "statement_id", "fund_name", "lp_name", "currency")}
+                       | {"as_of_date": date.fromisoformat(r["as_of_date"])}
+                       | {f: Decimal(r[f]) for f in ingest.MONEY})
+    return out
+
+
+def interest_flows(con, tenant: str, fund: str | None, lp: str | None) -> list[dict]:
+    """Manual notices as stored: the amount is the exact value sent, rounded only in output (pricing._money)."""
+    rows = con.execute("SELECT * FROM cashflows WHERE tenant = ? ORDER BY date, id", (tenant,))
+    return [{k: r[k] for k in ("id", "fund_name", "lp_name", "date", "type", "amount", "note", "created_by", "created_at")}
+            for r in rows if (fund is None or ikey(r["fund_name"]) == ikey(fund)) and (lp is None or ikey(r["lp_name"]) == ikey(lp))]
+
+
+def shown(flow: dict) -> dict:
+    return flow | {"amount": pricing._money(Decimal(flow["amount"]))}
+
+
+def roll(con, tenant: str, fund, lp, reference_date, close_date) -> dict:
+    """The roll-forward for an interest, with the contract's 404 and 422 answers."""
+    if not (fund or "").strip() or not (lp or "").strip() or not reference_date:
+        raise HTTPException(422, "fund, lp and reference_date are required.")
+    r = day(reference_date, "reference_date")
+    c = day(close_date, "close_date") if close_date else datetime.now(UTC).date()
+    if c < r:
+        raise HTTPException(422, f"close_date {c.isoformat()} is before reference_date {r.isoformat()}.")
+    try:
+        return pricing.roll_forward(interest_positions(con, tenant, fund, lp), interest_flows(con, tenant, fund, lp), r, c)
+    except LookupError:
+        raise HTTPException(404, f"No loaded position for this fund and LP on {r.isoformat()}.") from None
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
 
 
 def settings_of(con, tenant: str) -> dict:
@@ -821,6 +913,72 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         if u["role"] != "admin":  # the chain is global: only an admin sees its size; others get their own count
             v["events"] = con.execute("SELECT count(*) FROM audit WHERE tenant = ?", (u["tenant"],)).fetchone()[0]
         return v
+
+    # ---- pricing ----
+    @app.get("/api/rollforward")
+    def rollforward(fund: str | None = None, lp: str | None = None, reference_date: str | None = None,
+                    close_date: str | None = None, u: dict = Depends(who), con=DB):
+        return roll(con, u["tenant"], fund, lp, reference_date, close_date)
+
+    @app.post("/api/cashflows", status_code=201)
+    def add_cashflow(body: CashflowIn, u: dict = Depends(writer), con=DB):
+        if body.type not in ("call", "distribution"):
+            raise HTTPException(422, "type must be call or distribution.")
+        amount = number(body.amount, "amount")
+        if amount <= 0:
+            raise HTTPException(422, "amount must be above zero.")
+        on = day(body.date, "date")
+        held = interest_positions(con, u["tenant"], body.fund_name, body.lp_name)
+        if not held:
+            raise HTTPException(404, "No loaded positions for this fund and LP.")
+        latest = max(p["as_of_date"] for p in held)
+        if on <= latest:
+            raise HTTPException(422, f"date must be after the latest statement, dated {latest.isoformat()}: "
+                                     "that statement already includes flows up to its date.")
+        if any(f["date"] == on.isoformat() and f["type"] == body.type and Decimal(f["amount"]) == amount
+               for f in interest_flows(con, u["tenant"], body.fund_name, body.lp_name)):
+            raise HTTPException(409, "The same notice (date, type and amount) is already recorded for this interest.")
+        fund, lp = held[-1]["fund_name"], held[-1]["lp_name"]
+        cur = con.execute("INSERT INTO cashflows (tenant, fund_name, lp_name, date, type, amount, note, created_by, created_at) "
+                          "VALUES (?,?,?,?,?,?,?,?,?)", (u["tenant"], fund, lp, on.isoformat(), body.type,
+                                                         str(amount), body.note, u["user"], now()))
+        out = shown(next(f for f in interest_flows(con, u["tenant"], fund, lp) if f["id"] == cur.lastrowid))
+        audit.log(con, u["tenant"], actor(u), "cashflow_added", {k: out[k] for k in ("id", "fund_name", "lp_name", "date", "type", "amount")})
+        return out
+
+    @app.get("/api/cashflows")
+    def list_cashflows(fund: str | None = None, lp: str | None = None, u: dict = Depends(who), con=DB):
+        return [shown(f) for f in interest_flows(con, u["tenant"], fund, lp)]
+
+    @app.post("/api/bids", status_code=201)
+    def add_bid(body: BidIn, u: dict = Depends(writer), con=DB):
+        if not body.bidder:
+            raise HTTPException(422, "bidder is required.")
+        pct = number(body.pct_of_nav, "pct_of_nav")
+        rf = roll(con, u["tenant"], body.fund_name, body.lp_name, body.reference_date, body.close_date)
+        try:
+            bid = pricing.price_bid(rf, pct)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        out = {"fund_name": rf["fund_name"], "lp_name": rf["lp_name"], "currency": rf["currency"],
+               "reference_date": rf["reference_date"], "close_date": rf["close_date"], "bidder": body.bidder,
+               "nav_reference": rf["nav_reference"], "adjusted_nav": rf["adjusted_nav"], "unfunded_close": rf["unfunded_close"],
+               "calls_since": rf["calls_since"], "distributions_since": rf["distributions_since"]} | bid \
+              | {"created_by": u["user"], "created_at": now()}
+        cur = con.execute("INSERT INTO bids (tenant, fund_name, lp_name, body_json, implied, created_at) VALUES (?,?,?,?,?,?)",
+                          (u["tenant"], rf["fund_name"], rf["lp_name"], json.dumps(out), bid["implied_pct_of_adjusted_nav"], out["created_at"]))
+        out = {"id": cur.lastrowid} | out
+        audit.log(con, u["tenant"], actor(u), "bid_saved", {k: out[k] for k in ("id", "fund_name", "lp_name", "reference_date",
+                  "close_date", "bidder", "pct_of_nav", "settlement_price", "implied_pct_of_adjusted_nav")})
+        return out
+
+    @app.get("/api/bids")
+    def list_bids(fund: str | None = None, lp: str | None = None, u: dict = Depends(who), con=DB):
+        rows = [{"id": r["id"]} | json.loads(r["body_json"]) for r in con.execute("SELECT * FROM bids WHERE tenant = ?", (u["tenant"],))
+                if (fund is None or ikey(r["fund_name"]) == ikey(fund)) and (lp is None or ikey(r["lp_name"]) == ikey(lp))]
+        # best first: highest implied % of adjusted NAV, nulls last, then oldest
+        return sorted(rows, key=lambda b: (b["implied_pct_of_adjusted_nav"] is None,
+                                           -Decimal(b["implied_pct_of_adjusted_nav"] or 0), b["id"]))
 
     return app
 
