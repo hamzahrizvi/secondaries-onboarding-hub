@@ -696,6 +696,10 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     def index():
         return FileResponse(STATIC / "index.html")
 
+    @app.get("/healthz", include_in_schema=False)
+    def healthz():  # liveness for the container HEALTHCHECK; no auth, no tenant data
+        return {"ok": True}
+
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     # ---- auth ----

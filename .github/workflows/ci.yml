@@ -1,5 +1,7 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -8,5 +10,34 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      # tests/test_oidc_real.py signs in against node-oidc-provider; with CI set it fails rather than skips
+      - run: npm ci
+        working-directory: tests/idp
       - run: pip install -r requirements.txt pytest==9.2.0
       - run: python -m pytest -q
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t hub:ci .
+      - name: Run with a /data volume and check from outside
+        run: |
+          set -eu
+          docker run -d --name hub -p 8000:8000 -e HUB_SESSION_SECRET="$(openssl rand -hex 32)" -v hubdata:/data hub:ci
+          for i in $(seq 60); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' hub)" = healthy ] && break
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' hub)" = healthy
+          test "$(curl -fsS http://127.0.0.1:8000/healthz)" = '{"ok":true}'
+          curl -fsS -D - -o /dev/null http://127.0.0.1:8000/ | grep -i '^content-security-policy:'
+          docker exec hub test -f /data/hub.db
+          test "$(docker run --rm hub:ci id -u)" != 0
+          docker run --rm hub:ci sh -c 'for p in .env tests .git; do test ! -e "/app/$p" || { echo "/app/$p in image"; exit 1; }; done'
+          echo "Image size: $(docker image inspect hub:ci -f '{{.Size}}' | numfmt --to=iec)" >> "$GITHUB_STEP_SUMMARY"
+      - if: failure()
+        run: docker logs hub
