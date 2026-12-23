@@ -8,3 +8,14 @@ from hub import ingest
 def slow_grid(data):
     time.sleep(3)
     return ingest.pdf_grid_json(data)
+
+
+def sleep_long(_data):
+    time.sleep(30)
+    return "late"
+
+
+def env_names(_data):
+    import json
+    import os
+    return json.dumps(sorted(os.environ))

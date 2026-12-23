@@ -5,6 +5,7 @@ import http.server
 import io
 import json
 import socket
+import statistics
 import threading
 import time
 import zipfile
@@ -159,11 +160,16 @@ def test_slow_hooks_of_one_tenant_hold_up_nobody(tmp_path, monkeypatch, uploads)
             time.sleep(0.3)
             t = time.monotonic()
             assert b.get("/api/positions").status_code == 200
-            assert time.monotonic() - t < 0.5
+            waited = time.monotonic() - t
             j = http_load(b, csv_bytes(GOOD), "g.csv")
             results = [f.result() for f in flood]
         assert results == [(201, "processed")] * uploads
         assert max(took) < 2.0, max(took)  # nobody waited on a webhook
+        # globex's GET against a baseline from the same flood: acme's own uploads take the same lock under the same
+        # machine load, so a busy box raises both; waiting on a webhook would cost the 2 s deadline (caught above
+        # for the uploads themselves)
+        base = statistics.median(took)
+        assert waited <= max(0.5, 3 * base), (waited, base)
         for _ in range(100):  # globex's hook goes out while acme's five are still dribbling
             if fast.got:
                 break

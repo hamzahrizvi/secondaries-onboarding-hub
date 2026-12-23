@@ -18,7 +18,9 @@ import threading
 SECONDS, SLOTS, MEMORY = 10, 2, 1 << 30
 BUSY = "Busy reading other PDFs, try again shortly."
 _slots = threading.BoundedSemaphore(SLOTS)
+_tenants, _tenants_lock = set(), threading.Lock()  # one PDF job per tenant at a time, so no client takes both slots
 LIVE: set = set()  # child processes running now
+_ENV = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR")  # all the child gets from the server's environment
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the folder that holds the hub package
 
 
@@ -28,6 +30,10 @@ class Busy(Exception):
 
 def _main() -> None:
     """The child: read (sys.path, job) from stdin, run it under the caps, write (ok, result or message) to stdout."""
+    # self-destruct: even if the server is hard-killed and never reaps it, the child stops just past its budget
+    timer = threading.Timer(float(os.environ.get("HUB_PDF_SECONDS", SECONDS)) + 2, os._exit, (1,))
+    timer.daemon = True
+    timer.start()
     out = sys.stdout.buffer
     try:
         try:
@@ -50,13 +56,19 @@ def _main() -> None:
     out.flush()
 
 
-def run(fn, *args):
-    """fn(*args) in a fresh child process. Busy when SLOTS are in use; ValueError with the child's message, or
-    "The PDF took too long to read." after SECONDS (the child is killed and reaped)."""
-    if not _slots.acquire(blocking=False):
-        raise Busy(BUSY)
+def run(fn, *args, tenant: str | None = None):
+    """fn(*args) in a fresh child process. Busy when SLOTS are in use or this tenant already has a job running;
+    ValueError with the child's message, or "The PDF took too long to read." after SECONDS (the child is killed and
+    reaped)."""
+    with _tenants_lock:
+        if tenant in _tenants:
+            raise Busy(BUSY)
+        if not _slots.acquire(blocking=False):
+            raise Busy(BUSY)
+        _tenants.add(tenant)
     try:
-        env = os.environ | {"PYTHONPATH": os.pathsep.join([_ROOT, os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)}
+        # a minimal environment: never the session secret, LLM keys or anything else the server was given
+        env = {k: os.environ[k] for k in _ENV if k in os.environ} | {"PYTHONPATH": _ROOT, "HUB_PDF_SECONDS": str(SECONDS)}
         p = subprocess.Popen([sys.executable, "-c", "from hub.pdfwork import _main; _main()"], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=_ROOT)
         LIVE.add(p)
@@ -80,4 +92,6 @@ def run(fn, *args):
             return None
         raise ValueError("Could not read the .pdf file.")  # the child died without answering (killed for memory, say)
     finally:
-        _slots.release()
+        with _tenants_lock:
+            _tenants.discard(tenant)
+            _slots.release()
