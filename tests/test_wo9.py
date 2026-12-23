@@ -513,4 +513,4 @@ def test_child_environment_has_no_secrets(monkeypatch):
     names = json.loads(hm.pdfwork.run(slow_child.env_names, b""))
     assert not [n for n in names if n.upper() == "HUB_SESSION_SECRET" or n.upper().startswith("LLM_")], names
     assert set(names) <= {"PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "PYTHONPATH", "HUB_PDF_SECONDS"} | \
-        {n for n in names if n.startswith("__")}  # (Windows may add its own __PSLockdownPolicy-style names)
+        {"LC_CTYPE"} | {n for n in names if n.startswith("__")}  # Python sets LC_CTYPE itself on Linux (PEP 538); Windows may add __PSLockdownPolicy-style names
