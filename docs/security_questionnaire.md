@@ -85,9 +85,14 @@ Short answers to what a bank's vendor review usually asks, for this version of t
     upload is received, so a request size limit at the proxy is still needed.
     PDFs (WO-9) are read with pdfplumber (pdfminer.six underneath; text and ruling lines only, no scripts, forms
     or embedded files are run or opened), and never in the server process: each PDF job runs in a fresh child
-    Python process (subprocess; the answer comes back as plain text or bytes, never a pickle) that is killed after 10 seconds, at most 2 at a time (a third gets 503 "Busy
-    reading other PDFs, try again shortly.", audited). On Linux the child's address space is capped at 1 GB
-    (RLIMIT_AS); Windows has no such limit, so there the 10-second kill is the bound. Inside the child, decoded
+    Python process (subprocess; the answer comes back as plain text or bytes, never a pickle) that is killed
+    after 10 seconds and also stops itself 2 seconds later should the server die without killing it. At most 2
+    PDF jobs run at a time across all clients and at most 1 per client, so one client cannot hold both; anything
+    over gets 503 "Busy reading other PDFs, try again shortly." (audited for uploads). The child gets a minimal
+    environment (PATH, SYSTEMROOT, TEMP/TMP, PYTHONPATH for the hub package, its time budget): never the session
+    secret, LLM keys or any other server setting. On Linux, which is what the container runs, the child's
+    address space is capped at 1 GB (RLIMIT_AS). There is no memory cap on Windows: RLIMIT_AS is POSIX-only, so
+    a Windows host relies on the 10-second kill and the 50 MB decode cap below. Inside the child, decoded
     stream bytes are capped at 50 MB in all: Flate is inflated in steps that stop one byte past the budget, other
     filters are counted once decoded, and every stream in the file is decoded once at upload (images and
     objects no page uses included), so pdfium never meets a stream that was not counted. Refused with 422 and

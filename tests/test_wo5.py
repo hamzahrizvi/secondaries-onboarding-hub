@@ -9,7 +9,7 @@ import httpx
 import openpyxl
 
 import hub.main as hm
-from conftest import GOOD, HEAD, csv_bytes, live_server, load, upload
+from conftest import GOOD, HEAD, csv_bytes, live_server, load, slowest, upload
 from hub import ingest
 from hub.main import create_app
 
@@ -64,14 +64,23 @@ def test_xlsx_cap_is_5_mb_and_said_in_the_413(login):
 
 def test_near_cap_xlsx_parses_fast_and_never_blocks_another_client(tmp_path):
     data, other = near_cap(), near_cap("B")
+
+    def plain():  # the least any reader must do: openpyxl's own read-only pass over every row
+        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        ws = wb.worksheets[0]
+        ws.reset_dimensions()
+        sum(1 for _ in ws.iter_rows(values_only=True))
+        wb.close()
+    base = slowest(plain, n=1)
     t = time.perf_counter()
     headers, rows = ingest.read_table(data, "big.xlsx")
-    # generous: wall-clock parse time depends on the machine (0.4 s quiet, 1.7 s loaded); what matters is below,
-    # that another client is not held up while it runs
-    assert time.perf_counter() - t < 5.0 and headers == HEAD and len(rows) > 5000
+    took = time.perf_counter() - t
+    # relative to that baseline on the same machine, so load alone never fails it (0.4 s quiet, 7 s on a busy box)
+    assert took <= max(5.0, 5 * base), (took, base)
+    assert headers == HEAD and len(rows) > 5000
 
     app = create_app(str(tmp_path / "hub.db"), dev_login=True)
-    with live_server(app) as base, httpx.Client(base_url=base, timeout=30) as ana, httpx.Client(base_url=base, timeout=30) as bob:
+    with live_server(app) as base, httpx.Client(base_url=base, timeout=120) as ana, httpx.Client(base_url=base, timeout=120) as bob:
         ana.post("/auth/dev-login", json={"user": "ana", "tenant": "acme", "role": "analyst"}).raise_for_status()
         bob.post("/auth/dev-login", json={"user": "bob", "tenant": "globex", "role": "analyst"}).raise_for_status()
         up = lambda name, adm, data: ana.post("/api/statements", files={"file": (name, data)}, data={"administrator": adm})
@@ -83,21 +92,31 @@ def test_near_cap_xlsx_parses_fast_and_never_blocks_another_client(tmp_path):
 
         def worst_get_while(work):
             done, worst, out = threading.Event(), [0.0], {}
-            th = threading.Thread(target=lambda: (out.update(r=work()), done.set()))
+
+            def run():
+                try:
+                    out["r"] = work()
+                finally:  # if work raises (a client timeout), stop sampling instead of spinning forever
+                    done.set()
+            th = threading.Thread(target=run)
             th.start()
             while not done.is_set():
                 t0 = time.perf_counter()
                 assert bob.get("/api/positions").status_code == 200
                 worst[0] = max(worst[0], time.perf_counter() - t0)
+                time.sleep(0.02)  # sample, don't flood: a tight loop starves the upload of the GIL on a busy machine
             th.join()
             return worst[0], out["r"]
 
+        # a GET held up by a parse inside the lock would wait out the whole parse (took, measured above on this
+        # machine); the lock is only held for the inserts, a fraction of that, so load raises both together
+        bar = max(0.5, took / 3)
         worst, r = worst_get_while(lambda: up("known.xlsx", "Known", data))
         assert r.status_code == 201 and r.json()["status"] == "processed" and r.json()["positions"] > 5000
-        assert worst < 0.5, worst
+        assert worst <= bar, (worst, took)
         worst, r = worst_get_while(lambda: ana.post(f"/api/statements/{fresh['id']}/mapping", json=fresh["suggestion"]))
         assert r.status_code == 200 and r.json()["status"] == "processed"
-        assert worst < 0.5, worst
+        assert worst <= bar, (worst, took)
     app.state.con.close()
 
 

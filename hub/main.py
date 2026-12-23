@@ -842,7 +842,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
         pdf_grid = None
         try:
             if name.lower().endswith(".pdf"):  # WO-9: parsed in a killable child process, once; the grid is kept
-                pdf_grid = pdfwork.run(ingest.pdf_grid_json, data)
+                pdf_grid = pdfwork.run(ingest.pdf_grid_json, data, tenant=u["tenant"])
                 headers, rows = ingest.table(ingest.grid_load(pdf_grid))
             else:
                 headers, rows = ingest.read_table(data, name)
@@ -931,7 +931,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             hit = con.execute("SELECT png FROM page_images WHERE statement_id = ? AND page = ?", (st["id"], page)).fetchone()
         if hit is None:  # rendered once, in a killable child, outside the lock; repeats come from the table
             try:
-                png = pdfwork.run(ingest.pdf_page_png, st["content"], page)
+                png = pdfwork.run(ingest.pdf_page_png, st["content"], page, tenant=u["tenant"])
             except pdfwork.Busy as e:
                 raise HTTPException(503, str(e)) from None
             except ValueError as e:

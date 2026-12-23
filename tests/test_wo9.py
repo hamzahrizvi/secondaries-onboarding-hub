@@ -1,9 +1,12 @@
 """WO-9: PDF statements. Table PDFs and label/value statement PDFs load like a CSV; refusals are exact; every loaded
 figure points at its page, box and line."""
 import io
+import json
+import os
 import re
 import struct
 import subprocess
+import sys
 import threading
 import time
 import zlib
@@ -276,7 +279,7 @@ def test_runaway_parse_is_killed_with_no_orphan(app, login, monkeypatch):
 
 def test_third_concurrent_pdf_gets_503(app, login, monkeypatch):
     monkeypatch.setattr(hm.ingest, "pdf_grid_json", slow_child.slow_grid)  # sleeps 3 s in the child, then parses
-    clients = [login(user=f"u{i}") for i in range(3)]
+    clients = [login(user=f"u{i}", tenant=f"client {i}") for i in range(3)]  # three clients: one job each
     out = {}
     threads = [threading.Thread(target=lambda i=i: out.__setitem__(i, upload(clients[i], pdf([statement(lp=f"LP {i}")]),
                                                                            name=f"{i}.pdf"))) for i in range(2)]
@@ -471,3 +474,43 @@ def test_table_value_bbox_is_the_text_not_the_cell(login):
     assert abs(x0 - want_x0) <= 2 and abs(x1 - want_x1) <= 2, nav["bbox"]
     assert baseline - 10 <= t < baseline < bot <= baseline + 4, nav["bbox"]
     assert x1 - x0 < w - 20 and bot - t < row_h - 10  # well inside the cell, not the cell
+
+
+# ---- follow-up review (WO-9b): self-destruct, per-tenant cap, minimal environment ----
+
+def test_child_destroys_itself_past_its_budget():
+    """Run the child directly, as if the server had been hard-killed and never stops it: it exits on its own."""
+    import pickle
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT", "TEMP", "TMP")}
+    env |= {"PYTHONPATH": str(SAMPLES.parent), "HUB_PDF_SECONDS": "0.5"}
+    job = pickle.dumps((sys.path, pickle.dumps((slow_child.sleep_long, (b"",)))))
+    t = time.monotonic()
+    p = subprocess.run([sys.executable, "-c", "from hub.pdfwork import _main; _main()"], input=job, capture_output=True,
+                       env=env, timeout=20)
+    assert time.monotonic() - t < 10 and p.returncode == 1 and p.stdout == b""  # gone after 0.5 + 2 s, no answer
+
+
+def test_one_pdf_job_per_tenant(app, login, monkeypatch):
+    monkeypatch.setattr(hm.ingest, "pdf_grid_json", slow_child.slow_grid)
+    a1, a2, b = login(user="a1", tenant="acme"), login(user="a2", tenant="acme"), login(user="b1", tenant="globex")
+    out = {}
+    th = threading.Thread(target=lambda: out.update(a=upload(a1, pdf([statement(lp="LP A")]), name="a.pdf")))
+    th.start()
+    deadline = time.monotonic() + 20
+    while not hm.pdfwork.LIVE and time.monotonic() < deadline:
+        time.sleep(0.05)
+    r = upload(a2, pdf([statement(lp="LP A2")]), name="a2.pdf")
+    assert (r.status_code, r.json()["detail"]) == (503, "Busy reading other PDFs, try again shortly.")
+    rb = upload(b, pdf([statement(lp="LP B")]), name="b.pdf")  # a slot is still free for another client
+    th.join()
+    assert (out["a"].status_code, rb.status_code) == (201, 201)
+
+
+def test_child_environment_has_no_secrets(monkeypatch):
+    monkeypatch.setenv("HUB_SESSION_SECRET", "s" * 32)
+    monkeypatch.setenv("LLM_API_KEY", "sk-test-not-real")
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example")
+    names = json.loads(hm.pdfwork.run(slow_child.env_names, b""))
+    assert not [n for n in names if n.upper() == "HUB_SESSION_SECRET" or n.upper().startswith("LLM_")], names
+    assert set(names) <= {"PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "PYTHONPATH", "HUB_PDF_SECONDS"} | \
+        {n for n in names if n.startswith("__")}  # (Windows may add its own __PSLockdownPolicy-style names)

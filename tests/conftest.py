@@ -61,6 +61,17 @@ import time  # noqa: E402
 import uvicorn  # noqa: E402
 
 
+def slowest(call, n: int = 10) -> float:
+    """The slowest of n timed calls. Timing tests compare against this baseline, taken in the same test on the
+    same machine, so a busy machine raises the bar for both and only a real slowdown fails."""
+    worst = 0.0
+    for _ in range(n):
+        t = time.perf_counter()
+        call()
+        worst = max(worst, time.perf_counter() - t)
+    return worst
+
+
 @contextmanager
 def live_server(asgi_app):
     """Run an ASGI app on a free 127.0.0.1 port in a thread; yields its base URL."""
