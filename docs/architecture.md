@@ -55,8 +55,10 @@ saved mappings, drift, rules and exceptions need no PDF code. A page whose first
 row is dropped); otherwise each text line ending in a value (after a colon, a date, or a money amount) is a
 label/value pair, and a page that starts with the first statement's first label again starts the next row.
 The grid also carries each cell's page, line or row/column and box, which the source endpoints return, and
-the Source panel draws over a PNG of the page. The upload runs the PDF read in a thread with a 10 s limit,
-outside the lock.
+the Source panel draws over a PNG of the page. PDFs are only ever opened in `hub/pdfwork.py`'s child
+processes (a fresh `python -c` per job, killed after 10 s, two at a time, 1 GB on Linux, 50 MB of decoded streams): the upload
+stores the parsed grid as JSON on the statement (`pdf_grid_json`), which confirm, approve and the source
+endpoints use, and each rendered page PNG is kept in `page_images`.
 
 **Checks.** Every row is parsed with `Decimal` (never float) and checked against all rules, R0 to R6, with a
 1.00 tolerance on money checks. A row that breaks anything goes to `exceptions` with every rule code, a plain

@@ -5,12 +5,12 @@ import csv
 import difflib
 import io
 import json
+import math
 import re
+import zlib
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
-import httpx
-import openpyxl
 
 REQUIRED = ["fund_name", "lp_name", "as_of_date", "currency", "commitment", "contributions", "distributions", "nav",
             "unfunded", "opening_nav", "period_contributions", "period_distributions", "period_gains"]
@@ -146,6 +146,7 @@ def grid(data: bytes, filename: str) -> dict:
     sheet = None
     if filename.lower().endswith(".xlsx"):
         try:
+            import openpyxl  # imported here: the PDF child imports this module and never needs it
             wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
             ws = wb.worksheets[0]
             sheet = ws.title
@@ -188,7 +189,86 @@ def check_headers(headers: list[str]) -> None:
 
 # ---- PDF statements (WO-9) ----
 
-PDF_PAGES, PDF_SECONDS, PDF_MIN_CHARS = 50, 10, 20
+PDF_PAGES, PDF_MIN_CHARS, PDF_MAX_SIDE, PDF_MAX_BYTES = 50, 20, 14400, 50 * 1024 * 1024  # MAX_SIDE: 200 inches in points
+EXPANDS = "The PDF expands to more than 50 MB."
+
+
+class Expands(ValueError):
+    pass
+
+
+_left = [PDF_MAX_BYTES]  # decoded stream bytes still allowed in this process
+
+
+def _take(n: int) -> None:
+    _left[0] -= n
+    if _left[0] < 0:
+        raise Expands(EXPANDS)
+
+
+class _CappedInflate:
+    def __init__(self, *a):
+        self.d = zlib.decompressobj(*a)
+
+    def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+        out = self.d.decompress(data, max(_left[0], 0) + 1)  # never more than one byte past the budget
+        _take(len(out))
+        return out
+
+    def flush(self, *a) -> bytes:
+        out = self.d.flush(*a)
+        _take(len(out))
+        return out
+
+    def __getattr__(self, name):
+        return getattr(self.d, name)
+
+
+class _CappedZlib:
+    """Stands in for pdfminer's zlib: inflates within the budget."""
+    error = zlib.error
+    decompressobj = _CappedInflate
+
+    @staticmethod
+    def decompress(data: bytes) -> bytes:
+        d = _CappedInflate()
+        out = d.decompress(data) + d.flush()
+        if not d.eof:
+            raise zlib.error("incomplete or truncated stream")  # as zlib.decompress would: pdfminer then tries harder
+        return out
+
+
+def cap_streams(limit: int = PDF_MAX_BYTES) -> None:
+    """Cap the bytes pdfminer may decode in this process (call it in the PDF child): Flate output is metered as
+    it inflates, other filters' output once decoded."""
+    import pdfminer.pdftypes as t
+    _left[0] = limit
+    t.zlib = _CappedZlib
+    if not getattr(t.PDFStream.decode, "capped", False):
+        plain = t.PDFStream.decode
+
+        def decode(self):
+            flate = any(f in t.LITERALS_FLATE_DECODE for f, _ in self.get_filters())
+            plain(self)
+            if not flate:  # ponytail: LZW/RunLength output is counted after decoding; RLIMIT_AS bounds the spike on POSIX
+                _take(len(self.data))
+        decode.capped = True
+        t.PDFStream.decode = decode
+
+
+def _decode_all(doc) -> None:
+    """Decode every stream once (images too), so the byte cap covers what pdfium renders later."""
+    from pdfminer.pdftypes import PDFStream
+    for xref in doc.xrefs:
+        for objid in xref.get_objids():
+            try:
+                obj = doc.getobj(objid)
+                if isinstance(obj, PDFStream):
+                    obj.get_data()
+            except Expands:
+                raise
+            except Exception:
+                continue
 _CUR = "|".join(sorted(CURRENCIES)) + "|[$€£¥]"
 _NUM = r"\d{1,3}(?:[,.'’ \u00a0]?\d{3})*(?:[.,]\d+)?"
 _MONEY_END = re.compile(rf"(?:^|(?<=\s))((?:(?:{_CUR})\s?)?-?\(?-?(?:(?:{_CUR})\s?)?{_NUM}\)?(?:\s?(?:{_CUR}))?)$")
@@ -245,6 +325,10 @@ def pdf_grid(data: bytes) -> dict:
                 raise ValueError("The PDF is password-protected.")
             if len(pdf.pages) > PDF_PAGES:
                 raise ValueError(f"The PDF has more than {PDF_PAGES} pages.")
+            if any(max(abs(float(b[2]) - float(b[0])), abs(float(b[3]) - float(b[1])), float(p.width), float(p.height)) > PDF_MAX_SIDE
+                   for p in pdf.pages for b in [p.mediabox]):
+                raise ValueError("A PDF page is larger than 200 inches.")
+            _decode_all(pdf.doc)
             if sum(not ch["text"].isspace() for p in pdf.pages for ch in p.chars) < PDF_MIN_CHARS:
                 raise ValueError("The PDF has no text layer (scanned?). Send a text PDF, CSV or Excel.")
             sizes = {n: [round(float(p.width), 1), round(float(p.height), 1)] for n, p in enumerate(pdf.pages, 1)}
@@ -254,6 +338,8 @@ def pdf_grid(data: bytes) -> dict:
     except Exception as e:
         if e.args and isinstance(e.args[0], PDFPasswordIncorrect):
             raise ValueError("The PDF is password-protected.") from None
+        if e.args and isinstance(e.args[0], Expands):  # pdfplumber wraps what pdfminer raises while opening
+            raise ValueError(EXPANDS) from None
         raise ValueError("Could not read the .pdf file.") from None
     if g is None or len(g["columns"]) < 2 or not g["rows"]:
         raise ValueError("No table or label/value lines found in the PDF.")
@@ -319,36 +405,49 @@ def _pdf_statements(pages) -> dict:
             "where": {n: {i: c[1] for i, c in cells.items() if i < MAX_COLS} for n, cells in rows}}
 
 
+PNG_PIXELS = 4_000_000
+
+
 def pdf_page_png(data: bytes, n: int) -> bytes | None:
-    """Page n (1-based) as a PNG at most 1600 px wide, or None when there is no such page."""
+    """Page n (1-based) as a PNG at most 1600 px wide and PNG_PIXELS in all, or None when there is no such page."""
     import pdfplumber
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         if not 1 <= n <= len(pdf.pages):
             return None
         page = pdf.pages[n - 1]
+        w, h = float(page.width), float(page.height)
+        if max(w, h) > PDF_MAX_SIDE:
+            raise ValueError("A PDF page is larger than 200 inches.")
+        scale = min(1600 / w, (PNG_PIXELS / (w * h)) ** 0.5)
+        while math.ceil(w * scale) * math.ceil(h * scale) > PNG_PIXELS:  # pdfium rounds each side up
+            scale *= 0.99
         buf = io.BytesIO()
-        page.to_image(width=min(1600, round(float(page.width) * 2))).save(buf, format="PNG")
+        page.to_image(resolution=72 * scale).save(buf, format="PNG")
         return buf.getvalue()
 
 
-def within(seconds: float, fn, *args):
-    """fn(*args), or ValueError("The PDF took too long to read.") after seconds."""
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as Late
-    ex = ThreadPoolExecutor(max_workers=1)
-    try:
-        return ex.submit(fn, *args).result(timeout=seconds)
-    except Late:
-        # ponytail: a thread cannot be killed, so a slow parse finishes in the background; a worker process if hostile PDFs matter
-        raise ValueError("The PDF took too long to read.") from None
-    finally:
-        ex.shutdown(wait=False)
+def pdf_grid_json(data: bytes) -> str:
+    """pdf_grid as JSON: what the PDF child sends back and the statement stores."""
+    return json.dumps(pdf_grid(data))
+
+
+def grid_load(stored: str) -> dict:
+    """A grid back from pdf_grid_json."""
+    g = json.loads(stored)
+    return g | {"columns": [tuple(c) for c in g["columns"]], "rows": [tuple(r) for r in g["rows"]],
+                "where": {int(n): {int(i): tuple(v) for i, v in w.items()} for n, w in g["where"].items()},
+                "page_sizes": {int(p): v for p, v in g["page_sizes"].items()}}
+
+
+def table(g: dict) -> tuple[list[str], list[tuple[int, dict, int]]]:
+    """Headers and data rows of a grid as (row number below the header, {header: cell}, source row)."""
+    return [h for _, h in g["columns"]], [(src - g["header_row"], {h: (r[i] if i < len(r) else None) for i, h in g["columns"]}, src)
+                                          for src, r in g["rows"]]
 
 
 def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, dict, int]]]:
     """Headers and data rows as (row number below the header, {header: cell}, source row). ValueError when unreadable."""
-    g = grid(data, filename)
-    return [h for _, h in g["columns"]], [(src - g["header_row"], {h: (r[i] if i < len(r) else None) for i, h in g["columns"]}, src)
-                                          for src, r in g["rows"]]
+    return table(grid(data, filename))
 
 
 def parse_money(v, dec: str) -> Decimal:
@@ -495,6 +594,7 @@ def llm_suggest(api_key: str, base_url: str, model: str, headers: list[str], sam
               f"Targets: {FIELDS}. Reply with JSON only: {{\"mapping\": {{header: target or null}}, "
               "\"date_format\": python strptime format, \"decimal\": \".\" or \",\"}}.\n"
               f"Headers: {json.dumps(headers)}\nSample rows: {json.dumps(rows)}")
+    import httpx
     with httpx.Client(transport=transport, timeout=20) as c:
         r = c.post(f"{base_url.rstrip('/')}/chat/completions", headers={"Authorization": f"Bearer {api_key}"},
                    json={"model": model, "temperature": 0, "response_format": {"type": "json_object"},

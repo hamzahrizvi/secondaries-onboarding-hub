@@ -38,7 +38,7 @@ from pydantic import BaseModel, StrictFloat, StrictInt, StrictStr, StringConstra
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import audit, ingest, pricing
+from . import audit, ingest, pdfwork, pricing
 from .oidc import OIDC
 
 log = logging.getLogger("hub")
@@ -103,12 +103,15 @@ CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT
 -- INSERT OR REPLACE deletes the old row without firing DELETE triggers: refuse an insert onto an existing id
 CREATE TRIGGER IF NOT EXISTS audit_no_replace BEFORE INSERT ON audit WHEN EXISTS (SELECT 1 FROM audit WHERE id = NEW.id)
   BEGIN SELECT RAISE(ABORT, 'The audit log is append-only.'); END;
+CREATE TABLE IF NOT EXISTS page_images (
+  statement_id INTEGER NOT NULL, page INTEGER NOT NULL, png BLOB NOT NULL, PRIMARY KEY (statement_id, page));
 CREATE TABLE IF NOT EXISTS held_hooks (
   id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, actor TEXT NOT NULL, statement_id INTEGER NOT NULL,
   body BLOB NOT NULL, request_id TEXT, webhook_id INTEGER);
 """
 # Columns added after WO-1: added to an older database on start.
-MIGRATIONS = ["ALTER TABLE audit ADD COLUMN request_id TEXT", "ALTER TABLE statements ADD COLUMN pending_json TEXT",
+MIGRATIONS = ["ALTER TABLE statements ADD COLUMN pdf_grid_json TEXT",  # WO-9: a PDF is parsed once, in a child
+              "ALTER TABLE audit ADD COLUMN request_id TEXT", "ALTER TABLE statements ADD COLUMN pending_json TEXT",
               "ALTER TABLE statements ADD COLUMN pending_by TEXT", "ALTER TABLE statements ADD COLUMN pending_by_id TEXT",
               "ALTER TABLE held_hooks ADD COLUMN webhook_id INTEGER",
               # WO-7: every header a mapping was confirmed with (unused ones too), and a waiting file's column drift
@@ -495,9 +498,19 @@ def check(rows: list, mapping: dict, date_format: str, dec: str) -> list:
     return [(n, cells, *ingest.check_row(cells, mapping, date_format, dec), src) for n, cells, src in rows]
 
 
+def stored_grid(st) -> dict:
+    """The statement's grid: a PDF's as stored at upload (never opened again in this process), else the file read
+    again. Call it outside the app lock."""
+    if st["pdf_grid_json"]:
+        return ingest.grid_load(st["pdf_grid_json"])
+    if st["filename"].lower().endswith(".pdf"):  # only a PDF stored before grids were kept
+        raise HTTPException(409, "Upload this PDF again to read it.")
+    return ingest.grid(st["content"], st["filename"])
+
+
 def stored_rows(st) -> list:
-    """The statement's rows, parsed again from the stored file. Call it outside the app lock."""
-    return ingest.read_table(st["content"], st["filename"])[1]
+    """The statement's rows (see stored_grid)."""
+    return ingest.table(stored_grid(st))[1]
 
 
 def process(con, st, checked: list, used: dict) -> tuple[int, int]:
@@ -826,11 +839,15 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
                 reject(422, "The .xlsx file is damaged (not a valid zip).")
             if unzipped > MAX_UNZIPPED:
                 reject(413, "The .xlsx file unpacks to more than 5 MB. A capital account statement is a few hundred rows.")
+        pdf_grid = None
         try:
-            if name.lower().endswith(".pdf"):  # WO-9: a PDF gets a wall-clock limit
-                headers, rows = ingest.within(ingest.PDF_SECONDS, ingest.read_table, data, name)
+            if name.lower().endswith(".pdf"):  # WO-9: parsed in a killable child process, once; the grid is kept
+                pdf_grid = pdfwork.run(ingest.pdf_grid_json, data)
+                headers, rows = ingest.table(ingest.grid_load(pdf_grid))
             else:
                 headers, rows = ingest.read_table(data, name)
+        except pdfwork.Busy as e:
+            reject(503, str(e))
         except ValueError as e:
             reject(422, str(e))
         if not rows:
@@ -851,9 +868,9 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
                 audit.log(con, u["tenant"], actor(u), "duplicate_file", {"statement_id": dup["id"], "filename": name, "sha256": sha})
                 return statement_view(dup) | {"duplicate_file": True}
             cur = con.execute("INSERT INTO statements (tenant, administrator, filename, sha256, content, status, uploaded_by, "
-                              "uploaded_at, headers_json, sample_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                              "uploaded_at, headers_json, sample_json, pdf_grid_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                               (u["tenant"], adm, name, sha, data, "needs_mapping", u["user"], now(), json.dumps(headers),
-                               json.dumps([[ingest.text(r.get(h)) for h in headers] for r in sample])))
+                               json.dumps([[ingest.text(r.get(h)) for h in headers] for r in sample]), pdf_grid))
             st = con.execute("SELECT * FROM statements WHERE id = ?", (cur.lastrowid,)).fetchone()
             audit.log(con, u["tenant"], actor(u), "upload",
                       {"statement_id": st["id"], "filename": name, "administrator": adm, "sha256": sha, "rows": len(rows)})
@@ -907,10 +924,25 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     def statement_page(sid: str, n: str, request: Request, u: dict = Depends(who)):
         with tx(request.app) as con:
             st = owned(con, "statements", sid, u["tenant"])
-        pdf = st["filename"].lower().endswith(".pdf") and n.isdigit() and len(n) < 4
-        png = ingest.pdf_page_png(st["content"], int(n)) if pdf else None  # rendered outside the lock
-        if png is None:
-            raise HTTPException(404, "Not found.")
+            sizes = json.loads(st["pdf_grid_json"])["page_sizes"] if st["pdf_grid_json"] else {}
+            page = int(n) if n.isascii() and n.isdigit() and n.lstrip("0") in sizes else None
+            if page is None:
+                raise HTTPException(404, "Not found.")
+            hit = con.execute("SELECT png FROM page_images WHERE statement_id = ? AND page = ?", (st["id"], page)).fetchone()
+        if hit is None:  # rendered once, in a killable child, outside the lock; repeats come from the table
+            try:
+                png = pdfwork.run(ingest.pdf_page_png, st["content"], page)
+            except pdfwork.Busy as e:
+                raise HTTPException(503, str(e)) from None
+            except ValueError as e:
+                raise HTTPException(422, str(e)) from None
+            if png is None:
+                raise HTTPException(404, "Not found.")
+            with tx(request.app) as con:
+                con.execute("INSERT OR IGNORE INTO page_images (statement_id, page, png) VALUES (?,?,?)", (st["id"], page, png))
+                con.commit()
+        else:
+            png = hit["png"]
         return Response(png, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"})
 
     def source_of(request: Request, table: str, oid: str, u: dict) -> tuple:
@@ -920,7 +952,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
             if row["source_row"] is None:
                 raise HTTPException(404, "Source not recorded for rows loaded before this version.")
             st = con.execute("SELECT * FROM statements WHERE id = ?", (row["statement_id"],)).fetchone()
-        return row, st, ingest.grid(st["content"], st["filename"])
+        return row, st, stored_grid(st)
 
     @app.get("/api/positions/{pid}/source")
     def position_source(pid: str, request: Request, u: dict = Depends(who)):
@@ -931,7 +963,7 @@ def create_app(db_path: str, dev_login: bool = False, allow_private_webhooks: bo
     def exception_source(eid: str, request: Request, u: dict = Depends(who)):
         row, st, g = source_of(request, "exceptions", eid, u)
         used = json.loads(st["processed_json"])
-        cells = next((c for _, c, s in ingest.read_table(st["content"], st["filename"])[1] if s == row["source_row"]), None)
+        cells = next((c for _, c, s in ingest.table(g)[1] if s == row["source_row"]), None)
         if cells is None:
             raise HTTPException(404, "Source row not found in the stored file.")
         v, _ = ingest.check_row(cells, used["mapping"], used["date_format"], used["decimal"])

@@ -84,14 +84,21 @@ Short answers to what a bank's vendor review usually asks, for this version of t
     another client's requests are not held up by someone else's upload, confirm or approval. Every refused upload (413, 415, 422, and 423 while intake is paused) is written to the audit log. The 5 MB check happens after the
     upload is received, so a request size limit at the proxy is still needed.
     PDFs (WO-9) are read with pdfplumber (pdfminer.six underneath; text and ruling lines only, no scripts, forms
-    or embedded files are run or opened). Refused with 422 and audited: a file that does not start like a PDF,
-    any encrypted PDF (even one that opens without a password), more than 50 pages, fewer than 20 characters of
-    text (a scan), or more than 10 seconds of reading. The 10-second limit is a wall clock on the request: a
-    parse that runs past it carries on in a background thread until it finishes, so a worker process would be
-    the next step if hostile PDFs became a real concern. Page images for the Source panel are rendered by
-    pdfium (pypdfium2) at most 1600 px wide, for the owning client only, served as `image/png` with `nosniff`.
-    The original-file download sends a sanitised `filename=` plus a percent-encoded `filename*=UTF-8''...`, so a
-    name can never add a header line.
+    or embedded files are run or opened), and never in the server process: each PDF job runs in a fresh child
+    Python process (subprocess; the answer comes back as plain text or bytes, never a pickle) that is killed after 10 seconds, at most 2 at a time (a third gets 503 "Busy
+    reading other PDFs, try again shortly.", audited). On Linux the child's address space is capped at 1 GB
+    (RLIMIT_AS); Windows has no such limit, so there the 10-second kill is the bound. Inside the child, decoded
+    stream bytes are capped at 50 MB in all: Flate is inflated in steps that stop one byte past the budget, other
+    filters are counted once decoded, and every stream in the file is decoded once at upload (images and
+    objects no page uses included), so pdfium never meets a stream that was not counted. Refused with 422 and
+    audited: a file that does not start like a PDF, any encrypted PDF (even one that opens without a password),
+    more than 50 pages, a page side over 14,400 pt (200 inches), more than 50 MB decoded, fewer than 20
+    characters of text (a scan), or more than 10 seconds of reading. The parsed result (cells, pages, boxes) is
+    stored with the statement, so confirming, approving and the Source panel never open the PDF again. Page
+    images are rendered by pdfium (pypdfium2) in the same kind of child, at most 1600 px wide and 4 megapixels
+    in all, once per page: the PNG is kept in the database and repeats are served from there, for the owning
+    client only, as `image/png` with `nosniff`. The original-file download sends a sanitised `filename=` plus a
+    percent-encoded `filename*=UTF-8''...`, so a name can never add a header line.
 15. **Is input validated?** Mapping bodies, webhook URLs, notes and sign-in fields are validated; SQL is
     parametrised everywhere; the UI escapes all file content before display.
 16. **Session handling?** Signed cookie (itsdangerous), SameSite=Lax, with the Secure flag on (it can only be
@@ -110,4 +117,7 @@ Short answers to what a bank's vendor review usually asks, for this version of t
 20. **Dependencies?** FastAPI, uvicorn, httpx, openpyxl, python-multipart, itsdangerous and (from WO-9)
     pdfplumber 0.11.11 (MIT; brings pdfminer.six (MIT), pypdfium2 (Apache-2.0/BSD-3) and Pillow), pinned in
     `requirements.txt`. reportlab builds sample and test PDFs and is a dev dependency only. PyMuPDF (AGPL) is
-    not used. No automated vulnerability scanning in CI yet.
+    not used. CI runs `pip-audit` (pinned) on `requirements.txt` and fails on any known vulnerability. One
+    advisory is ignored by ID: GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940, Pillow ImageMath integer divide/modulo
+    overflow, no fixed release yet). It is not reachable here: the hub never calls ImageMath, and Pillow only
+    encodes the PNGs pdfium renders; it never opens an uploaded image.

@@ -3,7 +3,10 @@ figure points at its page, box and line."""
 import io
 import re
 import struct
+import subprocess
+import threading
 import time
+import zlib
 from urllib.parse import unquote
 
 import pytest
@@ -14,6 +17,7 @@ from reportlab.lib.pagesizes import A4, landscape  # noqa: E402
 from reportlab.platypus import Table, TableStyle  # noqa: E402
 
 import hub.main as hm  # noqa: E402
+import slow_child  # noqa: E402
 from hub import ingest  # noqa: E402
 from hub.main import tx  # noqa: E402
 from conftest import GOOD, HEAD, SAMPLES, csv_bytes, load, upload  # noqa: E402
@@ -181,24 +185,137 @@ def test_fifty_pages_is_fine():
     assert len(rows) == 50
 
 
-def test_slow_pdf_times_out_outside_the_lock(app, login, monkeypatch):
+# ---- bombs (security review): parsed in a killable child, with caps ----
+
+def raw_pdf(*contents: bytes, extra: bytes = b"", size=(595, 842)) -> bytes:
+    """A one-page PDF written by hand: each content stream FlateDecoded, plus extra objects as given."""
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Contents [%s] /Resources << /Font << /F1 4 0 R >> >> >>"
+            % (size[0], size[1], b" ".join(b"%d 0 R" % (5 + k) for k in range(len(contents)))),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    for c in contents:
+        z = zlib.compress(c, 9)
+        objs.append(b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(z) + z + b"\nendstream")
+    if extra:
+        objs.append(extra)
+    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    for n, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % n + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+TEXT = b"BT /F1 10 Tf 50 780 Td (Fund: Harrowgate Secondaries Fund V) Tj 0 -16 Td (Investor: Orrin Lake) Tj ET\n"
+
+
+def test_flate_bomb_is_refused(login):
+    bomb = raw_pdf(TEXT, b" " * (60 * 1024 * 1024))  # a 60 MB content stream of spaces
+    assert len(bomb) < 100_000
     c = login()
-    real, locked = ingest.read_table, []
-
-    def slow(data, name):
-        locked.append(app.state.lock.locked())
-        time.sleep(1.5)
-        return real(data, name)
-
-    monkeypatch.setattr(hm.ingest, "read_table", slow)
-    monkeypatch.setattr(hm.ingest, "PDF_SECONDS", 0.3)
-    t = time.monotonic()
-    r = upload(c, pdf([statement()]), name="slow.pdf")
-    assert (r.status_code, r.json()["detail"]) == (422, "The PDF took too long to read.")
-    assert time.monotonic() - t < 1.4 and locked == [False]
-    assert rejected(c)[0]["reason"] == "The PDF took too long to read."
+    r = upload(c, bomb, name="bomb.pdf")
+    assert (r.status_code, r.json()["detail"]) == (422, "The PDF expands to more than 50 MB.")
+    assert rejected(c)[0]["reason"] == "The PDF expands to more than 50 MB."
     assert c.get("/api/statements").json() == []
-    assert upload(c, csv_bytes(GOOD), name="fine.csv").status_code == 201  # CSVs have no wall-clock limit to trip
+    unused = raw_pdf(TEXT, extra=b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(z := zlib.compress(b"\0" * (60 << 20), 9))
+                     + z + b"\nendstream")  # an object no page points at is decoded too, so pdfium never meets it
+    r = upload(c, unused, name="unused.pdf")
+    assert (r.status_code, r.json()["detail"]) == (422, "The PDF expands to more than 50 MB.")
+    ok = raw_pdf(TEXT, b" " * (5 * 1024 * 1024))  # 5 MB unpacked is fine
+    assert upload(c, ok, name="ok.pdf").status_code == 201
+
+
+def test_capped_inflate_meters_every_path(monkeypatch):
+    import pdfminer.pdftypes as t
+    monkeypatch.setattr(t, "zlib", t.zlib)  # put pdfminer back after the test
+    monkeypatch.setattr(t.PDFStream, "decode", t.PDFStream.decode)
+    ingest.cap_streams(1000)
+    assert t.zlib.decompress(zlib.compress(b"a" * 900)) == b"a" * 900
+    with pytest.raises(ingest.Expands):
+        t.zlib.decompress(zlib.compress(b"a" * 200))  # 1,100 in all
+    ingest.cap_streams(1000)
+    with pytest.raises(ingest.Expands):
+        t.zlib.decompressobj().decompress(zlib.compress(b"b" * 2000))  # the path pdfminer's recovery takes
+    ingest.cap_streams(1000)
+    with pytest.raises(ingest.Expands):
+        t.PDFStream({"Filter": t.LITERALS_ASCIIHEX_DECODE[0]}, b"61" * 1001 + b">").get_data()  # other filters count too
+
+
+@pytest.mark.parametrize("size", [(1600, 60000), (14401, 500)])
+def test_huge_page_is_refused_at_upload(login, size):
+    c = login()
+    r = upload(c, pdf([statement()], size=size), name="tall.pdf")
+    assert (r.status_code, r.json()["detail"]) == (422, "A PDF page is larger than 200 inches.")
+
+
+def test_tall_page_png_stays_under_4_megapixels(login):
+    c = login()
+    s = load(c, pdf([statement()], size=(1600, 14000)), name="tall.pdf")
+    w, h = png_size(c.get(f"/api/statements/{s['id']}/pages/1.png").content)
+    assert w * h <= 4_000_000 and w <= 1600 and abs(h / w - 14000 / 1600) < 0.02
+
+
+def test_runaway_parse_is_killed_with_no_orphan(app, login, monkeypatch):
+    ops = b"BT /F1 1 Tf 10 10 Td (a) Tj ET\n" * 320_000  # tiny when compressed, a long parse
+    data = raw_pdf(TEXT, ops)
+    assert len(data) < 50_000
+    monkeypatch.setattr(hm.pdfwork, "SECONDS", 2)
+    made, real = [], subprocess.Popen
+    monkeypatch.setattr(hm.pdfwork.subprocess, "Popen", lambda *a, **k: made.append(real(*a, **k)) or made[-1])
+    c, t = login(), time.monotonic()
+    r = upload(c, data, name="slow.pdf")
+    assert (r.status_code, r.json()["detail"]) == (422, "The PDF took too long to read.")
+    assert time.monotonic() - t < 6
+    assert len(made) == 1 and made[0].poll() is not None and made[0].returncode != 0  # killed and reaped
+    assert hm.pdfwork.LIVE == set()
+    assert c.get("/api/statements").json() == []
+
+
+def test_third_concurrent_pdf_gets_503(app, login, monkeypatch):
+    monkeypatch.setattr(hm.ingest, "pdf_grid_json", slow_child.slow_grid)  # sleeps 3 s in the child, then parses
+    clients = [login(user=f"u{i}") for i in range(3)]
+    out = {}
+    threads = [threading.Thread(target=lambda i=i: out.__setitem__(i, upload(clients[i], pdf([statement(lp=f"LP {i}")]),
+                                                                           name=f"{i}.pdf"))) for i in range(2)]
+    for th in threads:
+        th.start()
+    deadline = time.monotonic() + 20
+    while len(hm.pdfwork.LIVE) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(hm.pdfwork.LIVE) == 2 and not app.state.lock.locked()  # both parse outside the lock
+    assert clients[2].get("/api/statements").status_code == 200  # the hub still answers meanwhile
+    r = upload(clients[2], pdf([statement(lp="LP 2")]), name="2.pdf")
+    assert (r.status_code, r.json()["detail"]) == (503, "Busy reading other PDFs, try again shortly.")
+    assert rejected(clients[2]) == [{"filename": "2.pdf", "status": 503, "reason": "Busy reading other PDFs, try again shortly."}]
+    for th in threads:
+        th.join()
+    assert [out[i].status_code for i in range(2)] == [201, 201]
+    assert hm.pdfwork.LIVE == set()
+
+
+def test_confirm_source_and_cached_png_never_open_the_pdf_again(login, monkeypatch):
+    c = login()
+    j = upload(c, pdf([statement()]), name="once.pdf").json()
+
+    def boom(*a, **k):
+        raise AssertionError("the PDF was opened again")
+    monkeypatch.setattr(hm.pdfwork, "run", boom)
+    monkeypatch.setattr(hm.ingest, "pdf_grid", boom)
+    monkeypatch.setattr(hm.ingest, "grid", boom)
+    j = c.post(f"/api/statements/{j['id']}/mapping", json=j["suggestion"]).json()
+    assert j["positions"] == 1
+    p = c.get("/api/positions").json()[0]
+    assert c.get(f"/api/positions/{p['id']}/source").json()["fields"]["nav"]["cell"] == "p1:15"
+    monkeypatch.undo()
+    first = c.get(f"/api/statements/{j['id']}/pages/1.png")
+    calls = []
+    monkeypatch.setattr(hm.pdfwork, "run", lambda *a: calls.append(a))  # a second render would land here
+    again = c.get(f"/api/statements/{j['id']}/pages/1.png")
+    assert again.status_code == 200 and again.content == first.content and calls == []
+    assert login(user="bo", tenant="globex").get(f"/api/statements/{j['id']}/pages/1.png").status_code == 404
 
 
 # ---- mappings and drift ----
@@ -305,7 +422,7 @@ def test_page_png(login):
     assert r.status_code == 200 and r.headers["content-type"] == "image/png" and r.headers["x-content-type-options"] == "nosniff"
     w, h = png_size(r.content)
     assert w <= 1600 and abs(h / w - A4[1] / A4[0]) < 0.01
-    for n in ("0", "3", "x", "1.5", "99999"):
+    for n in ("0", "3", "x", "1.5", "99999", "%D9%A1", "%EF%BC%91", "01x"):  # also Arabic-Indic and full-width digits
         assert c.get(f"/api/statements/{s['id']}/pages/{n}.png").status_code == 404, n
     other = login(user="bo", tenant="globex")
     assert other.get(f"/api/statements/{s['id']}/pages/1.png").status_code == 404
