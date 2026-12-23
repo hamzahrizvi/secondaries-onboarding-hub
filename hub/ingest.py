@@ -5,12 +5,12 @@ import csv
 import difflib
 import io
 import json
+import math
 import re
+import zlib
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
-import httpx
-import openpyxl
 
 REQUIRED = ["fund_name", "lp_name", "as_of_date", "currency", "commitment", "contributions", "distributions", "nav",
             "unfunded", "opening_nav", "period_contributions", "period_distributions", "period_gains"]
@@ -141,9 +141,12 @@ def grid(data: bytes, filename: str) -> dict:
                 raise TooBig(f"The file has more than {MAX_ROWS} rows.")
         return out
 
+    if filename.lower().endswith(".pdf"):
+        return pdf_grid(data)
     sheet = None
     if filename.lower().endswith(".xlsx"):
         try:
+            import openpyxl  # imported here: the PDF child imports this module and never needs it
             wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
             ws = wb.worksheets[0]
             sheet = ws.title
@@ -170,22 +173,281 @@ def grid(data: bytes, filename: str) -> dict:
     if top is None:
         raise ValueError("The file is empty.")
     cols = [(i, text(h)) for i, h in enumerate(raw[top]) if text(h)]
-    headers = [h for _, h in cols]
+    check_headers([h for _, h in cols])
+    return {"sheet": sheet, "header_row": top + 1, "columns": cols,
+            "rows": [(i + 1, r) for i, r in enumerate(raw) if i > top and not blank(r)]}
+
+
+def check_headers(headers: list[str]) -> None:
     if not headers:
         raise ValueError("The first row has no column headers.")
     if long := next((h for h in headers if len(h) > MAX_HEADER), None):
         raise ValueError(f"Column name too long: {long[:40]}... (over {MAX_HEADER} characters).")
     if len(set(headers)) != len(headers):
         raise ValueError("Two columns have the same header.")
-    return {"sheet": sheet, "header_row": top + 1, "columns": cols,
-            "rows": [(i + 1, r) for i, r in enumerate(raw) if i > top and not blank(r)]}
+
+
+# ---- PDF statements (WO-9) ----
+
+PDF_PAGES, PDF_MIN_CHARS, PDF_MAX_SIDE, PDF_MAX_BYTES = 50, 20, 14400, 50 * 1024 * 1024  # MAX_SIDE: 200 inches in points
+EXPANDS = "The PDF expands to more than 50 MB."
+
+
+class Expands(ValueError):
+    pass
+
+
+_left = [PDF_MAX_BYTES]  # decoded stream bytes still allowed in this process
+
+
+def _take(n: int) -> None:
+    _left[0] -= n
+    if _left[0] < 0:
+        raise Expands(EXPANDS)
+
+
+class _CappedInflate:
+    def __init__(self, *a):
+        self.d = zlib.decompressobj(*a)
+
+    def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+        out = self.d.decompress(data, max(_left[0], 0) + 1)  # never more than one byte past the budget
+        _take(len(out))
+        return out
+
+    def flush(self, *a) -> bytes:
+        out = self.d.flush(*a)
+        _take(len(out))
+        return out
+
+    def __getattr__(self, name):
+        return getattr(self.d, name)
+
+
+class _CappedZlib:
+    """Stands in for pdfminer's zlib: inflates within the budget."""
+    error = zlib.error
+    decompressobj = _CappedInflate
+
+    @staticmethod
+    def decompress(data: bytes) -> bytes:
+        d = _CappedInflate()
+        out = d.decompress(data) + d.flush()
+        if not d.eof:
+            raise zlib.error("incomplete or truncated stream")  # as zlib.decompress would: pdfminer then tries harder
+        return out
+
+
+def cap_streams(limit: int = PDF_MAX_BYTES) -> None:
+    """Cap the bytes pdfminer may decode in this process (call it in the PDF child): Flate output is metered as
+    it inflates, other filters' output once decoded."""
+    import pdfminer.pdftypes as t
+    _left[0] = limit
+    t.zlib = _CappedZlib
+    if not getattr(t.PDFStream.decode, "capped", False):
+        plain = t.PDFStream.decode
+
+        def decode(self):
+            flate = any(f in t.LITERALS_FLATE_DECODE for f, _ in self.get_filters())
+            plain(self)
+            if not flate:  # ponytail: LZW/RunLength output is counted after decoding; RLIMIT_AS bounds the spike on POSIX
+                _take(len(self.data))
+        decode.capped = True
+        t.PDFStream.decode = decode
+
+
+def _decode_all(doc) -> None:
+    """Decode every stream once (images too), so the byte cap covers what pdfium renders later."""
+    from pdfminer.pdftypes import PDFStream
+    for xref in doc.xrefs:
+        for objid in xref.get_objids():
+            try:
+                obj = doc.getobj(objid)
+                if isinstance(obj, PDFStream):
+                    obj.get_data()
+            except Expands:
+                raise
+            except Exception:
+                continue
+_CUR = "|".join(sorted(CURRENCIES)) + "|[$€£¥]"
+_NUM = r"\d{1,3}(?:[,.'’ \u00a0]?\d{3})*(?:[.,]\d+)?"
+_MONEY_END = re.compile(rf"(?:^|(?<=\s))((?:(?:{_CUR})\s?)?-?\(?-?(?:(?:{_CUR})\s?)?{_NUM}\)?(?:\s?(?:{_CUR}))?)$")
+_MON = r"(?:jan|feb|m[aä]r|apr|ma[iy]|jun|jul|aug|sep|o[ck]t|nov|de[cz])[a-zä]*\.?"
+_DATE_END = re.compile(rf"(?:^|(?<=\s))(\d{{1,2}}[ -]{_MON}[ -]\d{{4}}|{_MON} \d{{1,2}}, ?\d{{4}}|\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}"
+                       r"|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})$", re.I)
+
+
+def pdf_pair(line: str) -> tuple[str, str] | None:
+    """(label, value) when a statement line ends in a value: the text after the first colon, else a date, else a money
+    amount. The label loses its colon and trailing leader dots."""
+    if ":" in line and (v := line.split(":", 1)[1].strip()):
+        label = line.split(":", 1)[0]
+    elif m := _DATE_END.search(line) or _MONEY_END.search(line):
+        label, v = line[:m.start()], m.group(1)
+    else:
+        return None
+    label = " ".join(label.rstrip(" .:·…_").split())
+    return (label, v) if label else None
+
+
+def _box(b) -> list[float] | None:
+    return [round(float(x), 1) for x in b] if b else None
+
+
+def _text_box(page, cell):
+    """The extent of the text characters whose centre lies in the cell; the cell itself when it has none."""
+    if not cell:
+        return None
+    x0, top, x1, bottom = cell
+    ch = [c for c in page.chars if not c["text"].isspace()
+          and x0 <= (c["x0"] + c["x1"]) / 2 <= x1 and top <= (c["top"] + c["bottom"]) / 2 <= bottom]
+    if not ch:
+        return cell
+    return [min(c["x0"] for c in ch), min(c["top"] for c in ch), max(c["x1"] for c in ch), max(c["bottom"] for c in ch)]
+
+
+def _clean(c) -> str:
+    return " ".join(str(c or "").split())
+
+
+def pdf_grid(data: bytes) -> dict:
+    """A PDF as a grid. Table PDFs: the first table on a page whose first row has 4+ non-empty cells; later pages'
+    tables with the same header are appended. Otherwise statement PDFs: label/value lines, one row per statement.
+    Extra keys: "kind" ("table" or "statement"), "where" {source row: {column index: (page, cell, bbox)}} and
+    "page_sizes" {page: [width, height]}. Rows are numbered from 1 (header_row 0). ValueError when refused."""
+    import pdfplumber
+    from pdfminer.pdfdocument import PDFPasswordIncorrect
+    if b"%PDF-" not in data[:1024]:
+        raise ValueError("Could not read the .pdf file.")
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            if pdf.doc.encryption:
+                raise ValueError("The PDF is password-protected.")
+            if len(pdf.pages) > PDF_PAGES:
+                raise ValueError(f"The PDF has more than {PDF_PAGES} pages.")
+            if any(max(abs(float(b[2]) - float(b[0])), abs(float(b[3]) - float(b[1])), float(p.width), float(p.height)) > PDF_MAX_SIDE
+                   for p in pdf.pages for b in [p.mediabox]):
+                raise ValueError("A PDF page is larger than 200 inches.")
+            _decode_all(pdf.doc)
+            if sum(not ch["text"].isspace() for p in pdf.pages for ch in p.chars) < PDF_MIN_CHARS:
+                raise ValueError("The PDF has no text layer (scanned?). Send a text PDF, CSV or Excel.")
+            sizes = {n: [round(float(p.width), 1), round(float(p.height), 1)] for n, p in enumerate(pdf.pages, 1)}
+            g = _pdf_table(pdf.pages) or _pdf_statements(pdf.pages)
+    except ValueError:
+        raise
+    except Exception as e:
+        if e.args and isinstance(e.args[0], PDFPasswordIncorrect):
+            raise ValueError("The PDF is password-protected.") from None
+        if e.args and isinstance(e.args[0], Expands):  # pdfplumber wraps what pdfminer raises while opening
+            raise ValueError(EXPANDS) from None
+        raise ValueError("Could not read the .pdf file.") from None
+    if g is None or len(g["columns"]) < 2 or not g["rows"]:
+        raise ValueError("No table or label/value lines found in the PDF.")
+    check_headers([h for _, h in g["columns"]])
+    if len(g["rows"]) > MAX_ROWS:
+        raise TooBig(f"The file has more than {MAX_ROWS} rows.")
+    return {"sheet": None, "header_row": 0, "page_sizes": sizes} | g
+
+
+def _pdf_table(pages) -> dict | None:
+    header, rows, where = None, [], {}
+    for pno, page in enumerate(pages, 1):
+        for t in page.find_tables():
+            cells = t.extract()
+            if not cells or sum(bool(_clean(c)) for c in cells[0]) < 4:
+                continue
+            head = [_clean(c) for c in cells[0]][:MAX_COLS]
+            if header is None:
+                header = head
+            if [norm(h) for h in head] == [norm(h) for h in header]:
+                for j, r in enumerate(cells[1:], 2):  # j: the row on this page, the header row being r1
+                    r = [_clean(c) for c in r][:MAX_COLS]
+                    if not any(r) or [norm(c) for c in r] == [norm(h) for h in header]:
+                        continue  # blank, or the header repeated inside the table
+                    rows.append((len(rows) + 1, r))
+                    boxes = t.rows[j - 1].cells
+                    where[len(rows)] = {c: (pno, f"p{pno}:r{j}c{c + 1}", _box(_text_box(page, boxes[c] if c < len(boxes) else None)))
+                                        for c in range(len(r))}
+            break  # the first qualifying table on a page
+    if header is None:
+        return None
+    return {"kind": "table", "columns": [(i, h) for i, h in enumerate(header) if h], "rows": rows, "where": where}
+
+
+def _pdf_statements(pages) -> dict:
+    statements, first = [], None  # each statement: [(label, value, page, line, bbox)]
+    for pno, page in enumerate(pages, 1):
+        new_page = True
+        for ln, line in enumerate(page.extract_text_lines(), 1):
+            if not (p := pdf_pair(line["text"])):
+                continue
+            label, value = p
+            if first is None or (new_page and norm(label) == first):
+                first = first or norm(label)
+                statements.append([])
+            new_page = False
+            chars = [c for c in line["chars"] if not c["text"].isspace()]
+            mine = chars[max(0, len(chars) - len("".join(value.split()))):] or chars
+            box = [min(c["x0"] for c in mine), min(c["top"] for c in mine), max(c["x1"] for c in mine), max(c["bottom"] for c in mine)]
+            statements[-1].append((label, value, pno, ln, _box(box)))
+    labels, rows, where = [], [], {}
+    for n, st in enumerate(statements, 1):
+        seen, cells = {}, {}
+        for label, value, pno, ln, box in st:
+            seen[label] = seen.get(label, 0) + 1
+            name = label if seen[label] == 1 else f"{label} ({seen[label]})"
+            if name not in labels:
+                labels.append(name)
+            cells[labels.index(name)] = (value, (pno, f"p{pno}:{ln}", box))
+        rows.append((n, cells))
+    return {"kind": "statement", "columns": list(enumerate(labels[:MAX_COLS])),
+            "rows": [(n, [c[0] if (c := cells.get(i)) else None for i in range(min(len(labels), MAX_COLS))]) for n, cells in rows],
+            "where": {n: {i: c[1] for i, c in cells.items() if i < MAX_COLS} for n, cells in rows}}
+
+
+PNG_PIXELS = 4_000_000
+
+
+def pdf_page_png(data: bytes, n: int) -> bytes | None:
+    """Page n (1-based) as a PNG at most 1600 px wide and PNG_PIXELS in all, or None when there is no such page."""
+    import pdfplumber
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        if not 1 <= n <= len(pdf.pages):
+            return None
+        page = pdf.pages[n - 1]
+        w, h = float(page.width), float(page.height)
+        if max(w, h) > PDF_MAX_SIDE:
+            raise ValueError("A PDF page is larger than 200 inches.")
+        scale = min(1600 / w, (PNG_PIXELS / (w * h)) ** 0.5)
+        while math.ceil(w * scale) * math.ceil(h * scale) > PNG_PIXELS:  # pdfium rounds each side up
+            scale *= 0.99
+        buf = io.BytesIO()
+        page.to_image(resolution=72 * scale).save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def pdf_grid_json(data: bytes) -> str:
+    """pdf_grid as JSON: what the PDF child sends back and the statement stores."""
+    return json.dumps(pdf_grid(data))
+
+
+def grid_load(stored: str) -> dict:
+    """A grid back from pdf_grid_json."""
+    g = json.loads(stored)
+    return g | {"columns": [tuple(c) for c in g["columns"]], "rows": [tuple(r) for r in g["rows"]],
+                "where": {int(n): {int(i): tuple(v) for i, v in w.items()} for n, w in g["where"].items()},
+                "page_sizes": {int(p): v for p, v in g["page_sizes"].items()}}
+
+
+def table(g: dict) -> tuple[list[str], list[tuple[int, dict, int]]]:
+    """Headers and data rows of a grid as (row number below the header, {header: cell}, source row)."""
+    return [h for _, h in g["columns"]], [(src - g["header_row"], {h: (r[i] if i < len(r) else None) for i, h in g["columns"]}, src)
+                                          for src, r in g["rows"]]
 
 
 def read_table(data: bytes, filename: str) -> tuple[list[str], list[tuple[int, dict, int]]]:
     """Headers and data rows as (row number below the header, {header: cell}, source row). ValueError when unreadable."""
-    g = grid(data, filename)
-    return [h for _, h in g["columns"]], [(src - g["header_row"], {h: (r[i] if i < len(r) else None) for i, h in g["columns"]}, src)
-                                          for src, r in g["rows"]]
+    return table(grid(data, filename))
 
 
 def parse_money(v, dec: str) -> Decimal:
@@ -332,6 +594,7 @@ def llm_suggest(api_key: str, base_url: str, model: str, headers: list[str], sam
               f"Targets: {FIELDS}. Reply with JSON only: {{\"mapping\": {{header: target or null}}, "
               "\"date_format\": python strptime format, \"decimal\": \".\" or \",\"}}.\n"
               f"Headers: {json.dumps(headers)}\nSample rows: {json.dumps(rows)}")
+    import httpx
     with httpx.Client(transport=transport, timeout=20) as c:
         r = c.post(f"{base_url.rstrip('/')}/chat/completions", headers={"Authorization": f"Bearer {api_key}"},
                    json={"model": model, "temperature": 0, "response_format": {"type": "json_object"},

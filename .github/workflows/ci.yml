@@ -16,8 +16,21 @@ jobs:
       # tests/test_oidc_real.py signs in against node-oidc-provider; with CI set it fails rather than skips
       - run: npm ci
         working-directory: tests/idp
-      - run: pip install -r requirements.txt pytest==9.2.0
+      # reportlab builds the PDFs tests/test_wo9.py uploads; playwright stays out (the Edge tests skip in CI)
+      - run: pip install -r requirements.txt pytest==9.2.0 reportlab==5.2.0
       - run: python -m pytest -q
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install pip-audit==2.10.1
+      # Fails the job on any known vulnerability. GHSA-rr9w-vmjp-9cg9 (Pillow ImageMath divide/modulo overflow) has
+      # no fixed release and is not reachable: the hub never calls ImageMath. Drop the ignore once Pillow ships a fix.
+      - run: pip-audit -r requirements.txt --ignore-vuln GHSA-rr9w-vmjp-9cg9
 
   container:
     runs-on: ubuntu-latest

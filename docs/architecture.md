@@ -49,6 +49,17 @@ mapping, date format and decimal mark it was processed with. The source endpoint
 outside the lock, to show the cell, its raw text and the rows around it, so a later change to the saved mapping
 never moves where an old figure points.
 
+**PDF statements (WO-9).** `ingest.grid` reads a `.pdf` with pdfplumber into the same grid shape, so mapping,
+saved mappings, drift, rules and exceptions need no PDF code. A page whose first ruled table has a first row of
+4+ filled cells makes it a table PDF (later pages' tables with the same header are appended, a repeated header
+row is dropped); otherwise each text line ending in a value (after a colon, a date, or a money amount) is a
+label/value pair, and a page that starts with the first statement's first label again starts the next row.
+The grid also carries each cell's page, line or row/column and box, which the source endpoints return, and
+the Source panel draws over a PNG of the page. PDFs are only ever opened in `hub/pdfwork.py`'s child
+processes (a fresh `python -c` per job, killed after 10 s, two at a time, 1 GB on Linux, 50 MB of decoded streams): the upload
+stores the parsed grid as JSON on the statement (`pdf_grid_json`), which confirm, approve and the source
+endpoints use, and each rendered page PNG is kept in `page_images`.
+
 **Checks.** Every row is parsed with `Decimal` (never float) and checked against all rules, R0 to R6, with a
 1.00 tolerance on money checks. A row that breaks anything goes to `exceptions` with every rule code, a plain
 reason per problem and the raw cells; it is never dropped. Clean rows go to `positions`. Duplicates (R5)

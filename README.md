@@ -24,7 +24,8 @@ Every company, fund, LP and administrator name in `samples/`, the tests and the 
 
 ## What it does
 
-1. takes a `.csv` or `.xlsx` statement and the administrator's name,
+1. takes a `.csv`, `.xlsx` or text `.pdf` statement and the administrator's name (a PDF is read as a table, or
+   as label/value lines such as "Ending Capital Balance 14,625,000.00", one row per investor statement),
 2. suggests how its columns map to one standard schema (synonym table plus fuzzy match, or an LLM if a key is set;
    the LLM only ever sees the headers and up to 3 sample rows),
 3. lets a person confirm the mapping, then saves it for that client and administrator so the next file loads
@@ -75,7 +76,7 @@ start; a variable already set in the environment wins, and no value is ever logg
 
 ## Load the samples
 
-`samples/` holds three files from invented administrators:
+`samples/` holds files from invented administrators:
 
 | File | Administrator | Layout | Broken on purpose |
 |---|---|---|---|
@@ -84,6 +85,10 @@ start; a variable already set in the environment wins, and no value is ever logg
 | `saltmarsh_administration_2026Q1.xlsx` | Saltmarsh Administration | Excel dates and numbers, GBP | one row repeated (R5) |
 | `larchwick_fund_services_2026Q3.csv` | Larchwick Fund Services | same layout as Q2 | nothing: loads with the saved mapping |
 | `larchwick_fund_services_2026Q4.csv` | Larchwick Fund Services | "Ending NAV" renamed "Closing NAV", a fee column added | column drift: waits on Mapping with the old mapping carried over |
+| `larchwick_fund_services_2026Q4.pdf` | Larchwick Fund Services | the Q4 CSV as a 2-page table PDF, header repeated on page 2 | nothing: same columns as the Q4 CSV, so its saved mapping applies |
+| `harrowgate_partners_2026Q2_statement.pdf` | Harrowgate Partners | two investors' statement pages, label/value lines with leader dots, `(312,500.00)` and `USD 14,625,000.00` | Tallisford's ending balance has two digits swapped (R1, off by 9,000) |
+
+The two PDFs are built by `scripts/make_pdf_samples.py` (reportlab, a dev dependency).
 
 In the UI: Upload, type the administrator name, pick the file, Check and load, then hold Confirm and load on
 the Mapping page (about a second; holding Space works too).
@@ -117,8 +122,9 @@ print(r)  # {'id': 1, 'status': 'processed', 'positions': 7, 'exceptions': 1, ..
 | `POST /api/statements/{id}/approve`, `/reject` | admin, analyst, not the one who changed it | `{"note"}` (needed to reject) |
 | `GET /api/settings`, `PUT /api/settings` | any to read, admin to change | `{"intake_paused", "two_person_mapping"}` |
 | `GET /api/positions?fund=` | any | clean rows, each with its `source_row` |
-| `GET /api/positions/{id}/source`, `GET /api/exceptions/{id}/source` | any | where the row came from: file, sheet, `source_row`, per field `cell`, `column`, `header`, `raw`, `value`; the rows around it; for an exception its `problems` (404 for rows loaded before this existed) |
-| `GET /api/statements/{id}/file` | any | the original file, byte for byte, as an attachment (audited `file_downloaded`) |
+| `GET /api/positions/{id}/source`, `GET /api/exceptions/{id}/source` | any | where the row came from: file, sheet, `source_row`, per field `cell`, `column`, `header`, `raw`, `value`; the rows around it; for an exception its `problems` (404 for rows loaded before this existed, or when the stored file no longer has the row). For a PDF: `sheet` is "Page N", each field adds `page` and `bbox` ([x0, top, x1, bottom] in points), `cell` is `p1:16` (statement line) or `p2:r3c8` (table row and column), and `page_sizes` gives each page's size in points |
+| `GET /api/statements/{id}/file` | any | the original file, byte for byte, as an attachment (audited `file_downloaded`); `filename*` keeps a non-ASCII name |
+| `GET /api/statements/{id}/pages/{n}.png` | any | page n of a PDF statement as a PNG at most 1600 px wide (404 for another client, a non-PDF or no such page) |
 | `GET /api/portfolio` | any | latest row per fund and LP |
 | `GET /api/exceptions?status=open\|resolved` | any | failed rows |
 | `POST /api/exceptions/{id}/resolve` | admin, analyst | close with a note |
@@ -134,7 +140,9 @@ Every response carries `X-Request-ID`; errors are `{"detail", "request_id"}` wit
 ("Add a note."); a body that fails validation also carries the raw `errors` list. Uploads, mapping confirms and
 approvals answer 423 while intake is paused (requests already under way finish), an .xlsx that unpacks to more
 than 5 MB answers 413, and a file with headers but no data rows, or a column name over 200 characters,
-answers 422. The audit entry and webhook post for column drift list at most 50 names per list, with
+answers 422. A PDF answers 422 when it is password-protected, has more than 50 pages, has no text layer (a
+scan), is not really a PDF, has no table or label/value lines, has a page side over 200 inches, unpacks to
+more than 50 MB, or takes more than 10 seconds to read; while two PDFs are being read a third gets 503. The audit entry and webhook post for column drift list at most 50 names per list, with
 `"truncated": true` and the full `counts` when cut; the statement itself keeps every name.
 
 API docs (`/docs`, `/redoc`, `/openapi.json`) are served only with dev sign-in (`HUB_DEV_LOGIN=1`); a
@@ -188,7 +196,7 @@ or Edge is missing.
 ```
 
 Starts the hub on a fresh temporary database, signs in, uploads the four samples (three mappings confirmed,
-the Larchwick Q3 file loads straight away), uploads Larchwick Q4 (column drift: the banner, then confirm), then Portfolio (with a row's Source panel), Exceptions (one resolved), Pricing (a bid on Larchwick Q2 rolled to Q3), Audit and `/docs`
+the Larchwick Q3 file loads straight away), uploads Larchwick Q4 (column drift: the banner, then confirm), the Harrowgate PDF statement, then Portfolio (with a row's Source panel, and a PDF figure boxed on its page), Exceptions (one resolved), Pricing (a bid on Larchwick Q2 rolled to Q3), Audit and `/docs`
 (there because the demo runs with dev sign-in).
 Needs Edge and ffmpeg on PATH; uses one fixed Edge profile folder, `cv-edge-profile` in the system temp folder
 (set `HUB_EDGE_PROFILE` to use another; close any other Edge using it first). `--headed` to watch, `--speed 0.1` for a quick check run.

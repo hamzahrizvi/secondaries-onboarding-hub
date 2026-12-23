@@ -1,0 +1,2 @@
+# PDFs are byte-exact files: never convert their line endings
+*.pdf binary
